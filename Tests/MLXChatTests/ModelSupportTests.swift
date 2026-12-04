@@ -74,10 +74,10 @@ import MLXVLM
     /// Drift guard: the static list must stay in sync with the registries of the
     /// mlx-swift-lm version actually linked (LLM ∪ VLM; update after upgrades).
     @Test func staticListMatchesLLMAndVLMRegistries() async {
-        await PrismHadamardQwen35.register()
         await LFM3.register()
         await Spark25.register()
         await Inkling2.register()
+        await Qwen4MoE.register()
         for type in ModelSupport.supportedModelTypes {
             let inLLM = await LLMTypeRegistry.shared.contains(type)
             let inVLM = await VLMTypeRegistry.shared.contains(type)
@@ -104,6 +104,32 @@ import MLXVLM
     @Test func visionCapableFalseForPlainTextQwen3() {
         let config = #"{"model_type":"qwen3"}"#
         #expect(!ModelSupport.visionCapable(configJSON: json(config)))
+    }
+
+    @Test func qwen4MoEVisionCapableDependsOnVisionConfig() {
+        let withVision = """
+            {
+              "model_type": "qwen4_moe",
+              "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+              "vision_config": {"hidden_size": 1152, "depth": 27}
+            }
+            """
+        let withoutVision = """
+            {
+              "model_type": "qwen4_moe",
+              "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}
+            }
+            """
+        let emptyVision = """
+            {
+              "model_type": "qwen4_exp",
+              "vision_config": {}
+            }
+            """
+        #expect(ModelSupport.unsupportedReason(configJSON: json(withVision)) == nil)
+        #expect(ModelSupport.visionCapable(configJSON: json(withVision)))
+        #expect(!ModelSupport.visionCapable(configJSON: json(withoutVision)))
+        #expect(!ModelSupport.visionCapable(configJSON: json(emptyVision)))
     }
 
     // MARK: - directoryHasWeights

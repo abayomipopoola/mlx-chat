@@ -248,7 +248,7 @@ final class Inkling2VisionModel: Module {
 // MARK: - Processor
 
 /// The image settings of the processor, read from `config.json`.
-public struct Inkling2ProcessorConfiguration: Codable, Sendable {
+public struct Inkling2ProcessorConfiguration: Decodable, Sendable {
     public let patchSize: Int
     public let mergeSize: Int
     public let imageTokenId: Int
@@ -258,7 +258,7 @@ public struct Inkling2ProcessorConfiguration: Codable, Sendable {
         case imageTokenId = "image_token_id"
     }
 
-    private struct Vision: Codable {
+    private struct Vision: Decodable {
         let patchSize: Int?
         let mergeSize: Int?
 
@@ -280,13 +280,6 @@ public struct Inkling2ProcessorConfiguration: Codable, Sendable {
         patchSize = vision?.patchSize ?? 20
         mergeSize = vision?.mergeSize ?? 2
         imageTokenId = try c.decodeIfPresent(Int.self, forKey: .imageTokenId) ?? 200054
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(
-            Vision(patchSize: patchSize, mergeSize: mergeSize), forKey: .visionConfiguration)
-        try c.encode(imageTokenId, forKey: .imageTokenId)
     }
 }
 

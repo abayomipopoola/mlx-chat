@@ -13,6 +13,7 @@ import SwiftUI
 final class HeaderDropdown {
     enum Kind: Hashable {
         case modelPicker
+        case thinkingEffort
         case promptPresets
         case attach
     }

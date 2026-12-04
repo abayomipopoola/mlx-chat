@@ -10,13 +10,21 @@ enum Keys {
     static let appearance = "appearance"
     static let sidebarCollapsed = "sidebarCollapsed"
     static let thinkingEnabled = "thinking.enabled"
+    static let thinkingEffort = "thinking.effort"
     static let customModels = "customModels"
     static let streamedModelBookmarks = "streamedModelBookmarks"
     static let managedStreamedModelEnabled = "streamedModel.managed.enabled"
     static let managedStreamedModelPreferences = "streamedModel.managed.preferences"
     static let streamedModelContextTokens = "streamedModel.runtime.contextTokens"
     static let streamedModelExpertCacheSlots = "streamedModel.runtime.expertCacheSlots"
+    static let mlxStreamedExpertCacheSlots = "mlxStreamed.runtime.expertCacheSlots"
+    static let mlxStreamedExpertCacheSlotsByModel = "mlxStreamed.runtime.expertCacheSlotsByModel"
+    static let streamedModelExpertCacheSlotsByModel = "streamedModel.runtime.expertCacheSlotsByModel"
+    static let streamedModelContextTokensByModel = "streamedModel.runtime.contextTokensByModel"
     static let enabledMLXStreamedModelIDs = "mlxStreamed.enabledModelIDs"
+    static let disabledMLXSourceModelIDs = "mlxStreamed.disabledSourceModelIDs"
+    static let turboQuantKVEnabled = "performance.turboQuantKV"
+    static let speculativeDecodingEnabled = "performance.speculativeDecoding"
 
     enum Defaults {
         /// Apple Intelligence: the only engine guaranteed present on a fresh
@@ -29,8 +37,11 @@ enum Keys {
         static let appearance = "system"
         static let sidebarCollapsed = false
         static let thinkingEnabled = true
+        static let thinkingEffort = "high"
         static let streamedModelContextTokens = 4_096
         static let streamedModelExpertCacheSlots = 16
+        static let turboQuantKVEnabled = true
+        static let speculativeDecodingEnabled = true
     }
 }
 

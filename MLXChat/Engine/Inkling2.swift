@@ -1,6 +1,5 @@
 // Copyright © 2026 Apple Inc.
 
-import CoreImage
 import Foundation
 import MLX
 import MLXLLM
@@ -1713,11 +1712,9 @@ private final class Inkling2TextModel: Module {
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageInput?
 
     let config: Inkling2TextConfiguration
-    let visits: [Int]
 
     init(_ config: Inkling2TextConfiguration, streamer: Inkling2ExpertStreamer? = nil) {
         self.config = config
-        self.visits = config.layerVisits
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: config.vocabularySize, dimensions: config.hiddenSize)
         _embedNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
@@ -1850,6 +1847,7 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
     private let expertStreamer: Inkling2ExpertStreamer?
 
     public var isStreamingExpertsActive: Bool { expertStreamer != nil }
+    public var streamingResidentSlotBytes: UInt64 { expertStreamer?.residentSlotBytes ?? 0 }
     public var streamingStats: Inkling2StreamingStats? { expertStreamer?.stats }
 
     public func consumeStreamingError() -> Error? {
@@ -1884,13 +1882,21 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
     public static let reasoningProtocol = ReasoningConfig(
         startDelimiter: "<|content_thinking|>", endDelimiter: "<|end_message|>",
         promptStrategy: .none, isSpecialToken: true
-    ).declaringBudgetTransition(.immediate)
+    ).declaringBudgetTransition(
+        ReasoningBudgetTransition(afterEndDelimiter: "<|message_model|><|content_text|>")
+    )
 
     public var reasoningConfig: ReasoningConfig? { Self.reasoningProtocol }
 
     /// Chat-template `additionalContext` controlling Inkling 2's thinking effort.
+    public static func additionalContext(effort: ThinkingEffort) -> [String: any Sendable] {
+        ["reasoning_effort": effort.rawValue]
+    }
+
+    /// Chat-template `additionalContext` controlling Inkling 2's thinking effort.
+    /// Uses `"high"` when thinking is enabled for best accuracy.
     public static func additionalContext(thinkingEnabled: Bool) -> [String: any Sendable] {
-        ["reasoning_effort": thinkingEnabled ? "high" : "none"]
+        thinkingEnabled ? additionalContext(effort: .high) : ["reasoning_effort": "none"]
     }
 
     public var kvHeads: [Int] {
@@ -2079,6 +2085,8 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         return checkpoint
     }
 }
+
+extension Inkling2: MLXSSDStreamableModel {}
 
 extension Inkling2: LoRAModel {
     public var loraLayers: [Module] {
@@ -2387,6 +2395,15 @@ struct InklingFrameSanitizer: Sendable {
 
     mutating func finish() -> String {
         drain(final: true)
+    }
+
+    /// Flushes any safe non-marker text on cancellation while discarding a
+    /// trailing partial marker prefix (`<` or `<|...`) so incomplete frame
+    /// tags never leak into the transcript.
+    mutating func flushOnCancel() -> String {
+        let safe = drain(final: false)
+        buffer = ""
+        return safe
     }
 
     private mutating func drain(final: Bool) -> String {

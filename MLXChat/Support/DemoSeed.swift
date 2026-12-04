@@ -5,9 +5,6 @@ import Foundation
 /// delete it like any chat via the sidebar context menu.
 @MainActor
 enum DemoSeed {
-    /// The deterministic streamed-MoE prompt used by the release demo.
-    static let streamedMoEQuestion = moeQuestion
-
     /// The deterministic streamed-MoE reasoning text used by the release demo.
     static let streamedMoEThinking = moeThinking
 
@@ -114,10 +111,7 @@ enum DemoSeed {
     /// The same artifact question with no answer yet, so a capture can show the
     /// prompt sitting on its own before the reply arrives.
     @discardableResult
-    static func insertHTMLPrompt(
-        using store: ConversationStore,
-        modelID: String = "ornith-ai/Ornith-1.5-9B-MLX-4bit"
-    ) -> UUID {
+    static func insertHTMLPrompt(using store: ConversationStore) -> UUID {
         let conversation = store.newConversation()
         store.appendMessage(
             role: "user",
@@ -141,23 +135,6 @@ enum DemoSeed {
             content: malformedMarkdownAnswer,
             to: conversation,
             modelID: "streamed-moe/qwen3.6-35b-a3b-4bit")
-        store.save()
-        return conversation.id
-    }
-
-    /// Q1 knight/knave operators that Mona VF cannot draw as text.
-    @discardableResult
-    static func insertQ1Logic(using store: ConversationStore) -> UUID {
-        let conversation = store.newConversation()
-        store.appendMessage(
-            role: "user",
-            content: q1LogicQuestion,
-            to: conversation)
-        store.appendMessage(
-            role: "assistant",
-            content: q1LogicAnswer,
-            to: conversation,
-            modelID: "ornith-ai/Ornith-1.5-35B-A3B")
         store.save()
         return conversation.id
     }
@@ -301,26 +278,5 @@ enum DemoSeed {
         ## How it works
 
         Save as `tictactoe.html`. X and O take turns; a full board with no winner is a draw.
-        """
-
-    private static let q1LogicQuestion = """
-        Q1 — Logic (self-reference with a genuinely undetermined element) On an \
-        island, everyone is a knight or a knave. P, Q, R, S. Determine every \
-        consistent assignment.
-        """
-
-    private static let q1LogicAnswer = """
-        # Q1 — Logic
-
-        Let each islander be True (knight) or False (knave).
-
-        - **P:** "Q and R are the same type" → P ⇔ (Q = R), i.e., P ⇔ (Q ⇔ R)
-        - **Q:** "P is a knave OR S is a knight" → Q ⇔ (¬P ∨ S)
-        - **R:** "An odd number of the four are knaves" → R ⇔ (k is odd)
-        - **S:** "R is a knave" → S ⇔ ¬R
-
-        **Key deduction from S:** S ⇔ ¬R means S and R have opposite types.
-
-        **Q's statement:** Q ⇔ (¬P ∨ S). With S = T, (¬P ∨ T) is always True.
         """
 }

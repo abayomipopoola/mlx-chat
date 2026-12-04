@@ -14,7 +14,7 @@ enum RenderBlock: Identifiable, Hashable {
 }
 
 struct Artifact: Identifiable, Hashable {
-    enum Kind: Hashable { case code, html, svg, markdown }
+    enum Kind: Hashable { case code, html, svg }
 
     let id: Int
     let kind: Kind
@@ -32,7 +32,6 @@ struct Artifact: Identifiable, Hashable {
         switch (kind, language?.lowercased()) {
         case (.html, _): return "html"
         case (.svg, _): return "svg"
-        case (.markdown, _): return "md"
         case (_, "python"), (_, "py"): return "py"
         case (_, "swift"): return "swift"
         case (_, "javascript"), (_, "js"): return "js"
@@ -136,22 +135,23 @@ enum MessageSegmenter {
     private static func parseOpeningFence(
         _ line: String
     ) -> (marker: Character, length: Int, indent: String, language: String?)? {
-        var index = line.startIndex
+        let clean = line.hasSuffix("\r") ? line.dropLast() : Substring(line)
+        var index = clean.startIndex
         var indent = ""
-        while index < line.endIndex, line[index] == " ", indent.count < 3 {
+        while index < clean.endIndex, clean[index] == " ", indent.count < 3 {
             indent.append(" ")
-            index = line.index(after: index)
+            index = clean.index(after: index)
         }
-        guard index < line.endIndex else { return nil }
-        let marker = line[index]
+        guard index < clean.endIndex else { return nil }
+        let marker = clean[index]
         guard marker == "`" || marker == "~" else { return nil }
         var length = 0
-        while index < line.endIndex, line[index] == marker {
+        while index < clean.endIndex, clean[index] == marker {
             length += 1
-            index = line.index(after: index)
+            index = clean.index(after: index)
         }
         guard length >= 3 else { return nil }
-        let info = line[index...].trimmingCharacters(in: .whitespaces)
+        let info = clean[index...].trimmingCharacters(in: .whitespaces)
         // Backtick fences may not contain backticks in the info string (CommonMark).
         if marker == "`", info.contains("`") { return nil }
         let language = info.split(separator: " ").first.map(String.init)
@@ -159,9 +159,21 @@ enum MessageSegmenter {
     }
 
     private static func isClosingFence(_ line: String, marker: Character, minLength: Int) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0 == marker }) else { return false }
-        return trimmed.count >= minLength
+        let clean = line.hasSuffix("\r") ? line.dropLast() : Substring(line)
+        var index = clean.startIndex
+        var spaces = 0
+        while index < clean.endIndex, clean[index] == " ", spaces < 4 {
+            spaces += 1
+            index = clean.index(after: index)
+        }
+        guard spaces <= 3 else { return false }
+        var length = 0
+        while index < clean.endIndex, clean[index] == marker {
+            length += 1
+            index = clean.index(after: index)
+        }
+        guard length >= minLength else { return false }
+        return clean[index...].allSatisfy { $0 == " " || $0 == "\t" }
     }
 
     // MARK: - Artifact classification
@@ -196,7 +208,6 @@ enum MessageSegmenter {
         switch lang {
         case "html": kind = .html
         case "svg": kind = .svg
-        case "md", "markdown": kind = .markdown
         default: kind = .code
         }
         return Artifact(
@@ -233,7 +244,6 @@ enum MessageSegmenter {
         switch kind {
         case .html: return "HTML"
         case .svg: return "SVG"
-        case .markdown: return "Markdown"
         case .code:
             let display = language.flatMap { languageDisplayNames[$0.lowercased()] }
                 ?? language?.capitalized

@@ -64,8 +64,7 @@ struct RootView: View {
                     selectedConversationID = DemoSeed.insert(using: store, modelID: ssdOrnithID)
                 } else if arguments.contains("--seed-html-prompt-ssd"),
                           let store = chat.conversationStore {
-                    selectedConversationID = DemoSeed.insertHTMLPrompt(
-                        using: store, modelID: ssdOrnithID)
+                    selectedConversationID = DemoSeed.insertHTMLPrompt(using: store)
                 } else if arguments.contains("--seed-html-preview-ssd"),
                           let store = chat.conversationStore {
                     selectedConversationID = DemoSeed.insertOrnithHTMLPreview(
@@ -76,9 +75,6 @@ struct RootView: View {
                 } else if arguments.contains("--seed-moe-demo-prompt"),
                           let store = chat.conversationStore {
                     selectedConversationID = DemoSeed.insertMoEPrompt(using: store)
-                } else                 if arguments.contains("--seed-q1-logic"),
-                          let store = chat.conversationStore {
-                    selectedConversationID = DemoSeed.insertQ1Logic(using: store)
                 } else if arguments.contains("--seed-markdown-regression"),
                           let store = chat.conversationStore {
                     selectedConversationID = DemoSeed.insertMarkdownRegression(using: store)
@@ -249,6 +245,10 @@ struct RootView: View {
             ModelPickerPanel(onManageModels: { navigation.push(.models) })
                 .dropdownChrome(width: 185)
                 .offset(x: max(8, anchor.maxX - 185), y: anchor.maxY + 6)
+        case .thinkingEffort:
+            ThinkingEffortPanel()
+                .dropdownChrome(width: 210)
+                .offset(x: max(8, anchor.maxX - 210), y: anchor.maxY + 6)
         case .promptPresets:
             PromptPresetPanel()
                 .dropdownChrome(width: 175)

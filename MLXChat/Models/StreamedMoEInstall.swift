@@ -36,7 +36,6 @@ struct StreamedMoEVariant: Identifiable, Hashable, Sendable {
     let modelID: String
     let sourceRepoID: String
     let sourceRevision: String
-    let sourceIndexSHA256: String
     let displayName: String
     let quantLabel: String
     let helperModelArgument: String
@@ -86,6 +85,45 @@ struct StreamedMoEVariant: Identifiable, Hashable, Sendable {
         architecture == .gemma4
             && !VisionPackLocation.packLooksPresent(beside: managedDirectory)
     }
+
+    func recommendedExpertCacheSlots(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        let gib: UInt64 = 1_073_741_824
+        switch architecture {
+        case .gemma4:
+            if physicalMemoryBytes >= 24 * gib { return 32 }
+            if physicalMemoryBytes >= 16 * gib { return 16 }
+            return 8
+        case .qwen36:
+            if physicalMemoryBytes >= 24 * gib { return 32 }
+            if physicalMemoryBytes >= 16 * gib { return 24 }
+            return 16
+        case .lfm2moe:
+            if physicalMemoryBytes >= 32 * gib { return 24 }
+            if physicalMemoryBytes >= 16 * gib { return 16 }
+            return 8
+        case .flint:
+            if physicalMemoryBytes >= 24 * gib { return 32 }
+            if physicalMemoryBytes >= 16 * gib { return 24 }
+            return 16
+        }
+    }
+
+    func recommendedContextTokens(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        physicalMemoryBytes >= 24 * 1_073_741_824 ? 8_192 : 4_096
+    }
+
+    func slowPerformanceNotice(
+        forSlots slots: Int,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> String? {
+        let recommended = recommendedExpertCacheSlots(physicalMemoryBytes: physicalMemoryBytes)
+        guard slots < recommended else { return nil }
+        return "Below the recommended \(recommended)-slot setting for \(displayName) — uses less RAM, but first-token time (TTFT) and reply speed may be slower due to extra SSD reads."
+    }
 }
 
 /// The final payload and resumable sidecars for one app-managed install.
@@ -132,6 +170,129 @@ struct StreamedMoERuntimeSettings: Equatable, Sendable {
             contextTokens: contextTokens,
             expertCacheSlots: expertCacheSlots)
     }
+
+    private static func savedInt(
+        forModelID modelID: String,
+        key: String,
+        defaults: UserDefaults
+    ) -> Int? {
+        guard let dict = defaults.dictionary(forKey: key),
+              let raw = dict[modelID],
+              !(raw is Bool) else { return nil }
+        if let intValue = raw as? Int { return intValue }
+        if let number = raw as? NSNumber { return number.intValue }
+        return nil
+    }
+
+    static func current(
+        for variant: StreamedMoEVariant?,
+        defaults: UserDefaults = .standard,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Self {
+        guard let variant else { return current(defaults: defaults) }
+        let contextTokens: Int
+        if let saved = savedInt(
+            forModelID: variant.modelID,
+            key: Keys.streamedModelContextTokensByModel,
+            defaults: defaults),
+           allowedContextTokens.contains(saved)
+        {
+            contextTokens = saved
+        } else if let legacy = defaults.object(forKey: Keys.streamedModelContextTokens) as? Int,
+                  allowedContextTokens.contains(legacy)
+        {
+            contextTokens = legacy
+        } else {
+            contextTokens = variant.recommendedContextTokens(
+                physicalMemoryBytes: physicalMemoryBytes)
+        }
+
+        let expertCacheSlots: Int
+        if let saved = savedInt(
+            forModelID: variant.modelID,
+            key: Keys.streamedModelExpertCacheSlotsByModel,
+            defaults: defaults),
+           allowedExpertCacheSlots.contains(saved)
+        {
+            expertCacheSlots = saved
+        } else if let legacy = defaults.object(forKey: Keys.streamedModelExpertCacheSlots) as? Int,
+                  allowedExpertCacheSlots.contains(legacy)
+        {
+            expertCacheSlots = legacy
+        } else {
+            expertCacheSlots = variant.recommendedExpertCacheSlots(
+                physicalMemoryBytes: physicalMemoryBytes)
+        }
+
+        return Self(
+            contextTokens: contextTokens,
+            expertCacheSlots: expertCacheSlots)
+    }
+
+    static func setContextTokens(
+        _ tokens: Int,
+        for modelID: String,
+        defaults: UserDefaults = .standard
+    ) {
+        let valid = allowedContextTokens.contains(tokens)
+            ? tokens : Keys.Defaults.streamedModelContextTokens
+        var dict = defaults.dictionary(forKey: Keys.streamedModelContextTokensByModel) ?? [:]
+        dict[modelID] = valid
+        defaults.set(dict, forKey: Keys.streamedModelContextTokensByModel)
+    }
+
+    static func setExpertCacheSlots(
+        _ slots: Int,
+        for variant: StreamedMoEVariant,
+        defaults: UserDefaults = .standard
+    ) {
+        let valid = allowedExpertCacheSlots.contains(slots)
+            ? slots : Keys.Defaults.streamedModelExpertCacheSlots
+        var dict = defaults.dictionary(forKey: Keys.streamedModelExpertCacheSlotsByModel) ?? [:]
+        dict[variant.modelID] = valid
+        defaults.set(dict, forKey: Keys.streamedModelExpertCacheSlotsByModel)
+    }
+
+    static func hasConfiguredSettings(
+        for variant: StreamedMoEVariant,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        savedInt(
+            forModelID: variant.modelID,
+            key: Keys.streamedModelExpertCacheSlotsByModel,
+            defaults: defaults) != nil
+            && savedInt(
+                forModelID: variant.modelID,
+                key: Keys.streamedModelContextTokensByModel,
+                defaults: defaults) != nil
+    }
+
+    static func applyRecommendedSettingsIfUnconfigured(
+        for variant: StreamedMoEVariant,
+        defaults: UserDefaults = .standard,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) {
+        if savedInt(
+            forModelID: variant.modelID,
+            key: Keys.streamedModelExpertCacheSlotsByModel,
+            defaults: defaults) == nil
+        {
+            setExpertCacheSlots(
+                variant.recommendedExpertCacheSlots(physicalMemoryBytes: physicalMemoryBytes),
+                for: variant,
+                defaults: defaults)
+        }
+        if savedInt(
+            forModelID: variant.modelID,
+            key: Keys.streamedModelContextTokensByModel,
+            defaults: defaults) == nil
+        {
+            setContextTokens(
+                variant.recommendedContextTokens(physicalMemoryBytes: physicalMemoryBytes),
+                for: variant.modelID,
+                defaults: defaults)
+        }
+    }
 }
 
 /// Model-specific pins for each checkpoint supported by the SSD-streamed
@@ -142,7 +303,6 @@ enum StreamedMoEInstall {
         modelID: "streamed-moe/gemma-4-26b-a4b-it-4bit",
         sourceRepoID: "mlx-community/gemma-4-26b-a4b-it-4bit",
         sourceRevision: "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
-        sourceIndexSHA256: "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13",
         displayName: "Gemma 4 26B A4B",
         quantLabel: "4-bit · SSD",
         helperModelArgument: "gemma4",
@@ -154,7 +314,6 @@ enum StreamedMoEInstall {
         modelID: "streamed-moe/gemma-4-26b-a4b-it-qat-4bit",
         sourceRepoID: "mlx-community/gemma-4-26B-A4B-it-qat-4bit",
         sourceRevision: "0e3cbab38ce568cf6e23543010d08d03b731910c",
-        sourceIndexSHA256: "5455e83705bbdd4e3702c7d4f9d49d4900e84533036628f74500538075dd5c80",
         displayName: "Gemma 4 26B A4B QAT",
         quantLabel: "QAT 4-bit · SSD",
         helperModelArgument: "gemma4-qat",
@@ -166,7 +325,6 @@ enum StreamedMoEInstall {
         modelID: "streamed-moe/qwen3.6-35b-a3b-4bit",
         sourceRepoID: "mlx-community/Qwen3.6-35B-A3B-4bit",
         sourceRevision: "38740b847e4cb78f352aba30aa41c76e08e6eb46",
-        sourceIndexSHA256: "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
         displayName: "Qwen3.6 35B A3B",
         quantLabel: "4-bit · SSD",
         helperModelArgument: "qwen36",
@@ -178,7 +336,6 @@ enum StreamedMoEInstall {
         modelID: "streamed-moe/ornith-1.5-35b-a3b-4bit",
         sourceRepoID: "ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit",
         sourceRevision: "19504d912fa8fc7622bf6b1de3db5d5d890b1f02",
-        sourceIndexSHA256: "c118f13c0dcb729e4ca2e3d653ab193067551eb1a6410badb5192eb426104f36",
         displayName: "Ornith 1.5 35B A3B",
         quantLabel: "4-bit · SSD",
         helperModelArgument: "ornith15",
@@ -190,7 +347,6 @@ enum StreamedMoEInstall {
         modelID: "streamed-moe/lfm2.5-24b-a2b-4bit",
         sourceRepoID: "LiquidAI/LFM2.5-24B-A2B-MLX-4bit",
         sourceRevision: "667408d494bde191c2cb9dd4f4549827816b9275",
-        sourceIndexSHA256: "7887b03265aef7824c8e5b9a51667e486f889749240d8c59a95f3cd899e86e4a",
         displayName: "LFM2.5 24B A2B",
         quantLabel: "4-bit · SSD",
         helperModelArgument: "lfm25",
@@ -202,7 +358,6 @@ enum StreamedMoEInstall {
         modelID: "streamed-moe/flint-40b-a2.5b-4bit",
         sourceRepoID: "RecursiveSI/flint-int4",
         sourceRevision: "3b93f9053b530488405ae9fca51d4900d6ce21f0",
-        sourceIndexSHA256: "5638b87fac6571726a7d5be1b91371b91f535a2b9aeb632c6362d15e1e084730",
         displayName: "Flint 40B A2.5B",
         quantLabel: "4-bit · SSD",
         helperModelArgument: "flint",
@@ -234,7 +389,6 @@ enum StreamedMoEInstall {
 
     /// Source payload of the Gemma vision companion, plus a small allowance
     /// for `processor_config.json`, `manifest.json`, and the receipt.
-    static let visionCompanionSourceBytes: UInt64 = 1_140_925_536
     static let approximateVisionCompanionBytes: UInt64 = 1_140_925_536 + 262_144
 
     static func visionCompanionLooksPresent(beside directory: URL) -> Bool {

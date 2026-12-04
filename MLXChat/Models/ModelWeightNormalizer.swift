@@ -45,14 +45,11 @@ enum ModelWeightNormalizer {
             options: [.skipsHiddenFiles])
             .filter { $0.pathExtension == "safetensors" }
 
-        var repairedAnyHeader = false
         for file in files {
-            repairedAnyHeader = try normalizeSafetensorsFile(file) || repairedAnyHeader
+            _ = try normalizeSafetensorsFile(file)
         }
 
-        if repairedAnyHeader {
-            try normalizeIndexIfPresent(in: directory)
-        }
+        try normalizeIndexIfPresent(in: directory)
     }
 
     /// Pure header transformation used by focused tests.
@@ -85,27 +82,31 @@ enum ModelWeightNormalizer {
     }
 
     private static func normalizeSafetensorsFile(_ file: URL) throws -> Bool {
-        let handle = try FileHandle(forReadingFrom: file)
-        let lengthData = try handle.read(upToCount: 8) ?? Data()
-        guard lengthData.count == 8 else {
-            try handle.close()
-            throw NormalizationError.malformedHeader(file.lastPathComponent)
-        }
+        let (lengthData, header): (Data, Data) = try {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let lengthData = try handle.read(upToCount: 8) ?? Data()
+            guard lengthData.count == 8 else {
+                throw NormalizationError.malformedHeader(file.lastPathComponent)
+            }
 
-        let headerLength = lengthData.enumerated().reduce(UInt64(0)) { value, byte in
-            value | (UInt64(byte.element) << UInt64(byte.offset * 8))
-        }
-        guard headerLength > 0,
-              headerLength <= UInt64(maximumHeaderBytes),
-              headerLength <= UInt64(Int.max)
-        else {
-            try handle.close()
-            throw NormalizationError.malformedHeader(file.lastPathComponent)
-        }
+            let headerLength = lengthData.enumerated().reduce(UInt64(0)) { value, byte in
+                value | (UInt64(byte.element) << UInt64(byte.offset * 8))
+            }
+            guard headerLength > 0,
+                  headerLength <= UInt64(maximumHeaderBytes),
+                  headerLength <= UInt64(Int.max)
+            else {
+                throw NormalizationError.malformedHeader(file.lastPathComponent)
+            }
 
-        let header = try handle.read(upToCount: Int(headerLength)) ?? Data()
-        try handle.close()
-        guard header.count == Int(headerLength),
+            let header = try handle.read(upToCount: Int(headerLength)) ?? Data()
+            guard header.count == Int(headerLength) else {
+                return (lengthData, Data())
+            }
+            return (lengthData, header)
+        }()
+        guard header.count > 0,
               let normalized = try normalizedHeaderJSON(header)
         else { return false }
         guard normalized.count <= header.count else {
@@ -117,10 +118,10 @@ enum ModelWeightNormalizer {
         var padded = normalized
         padded.append(Data(repeating: 0x20, count: header.count - normalized.count))
         let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
         try writer.seek(toOffset: 8)
         try writer.write(contentsOf: padded)
         try writer.synchronize()
-        try writer.close()
         return true
     }
 
@@ -137,10 +138,10 @@ enum ModelWeightNormalizer {
         var padded = normalized
         padded.append(Data(repeating: 0x20, count: original.count - normalized.count))
         let writer = try FileHandle(forWritingTo: indexURL)
+        defer { try? writer.close() }
         try writer.seek(toOffset: 0)
         try writer.write(contentsOf: padded)
         try writer.synchronize()
-        try writer.close()
     }
 
     private static func normalizeConfigIfNeeded(_ original: Data, at configURL: URL) throws {
@@ -148,11 +149,11 @@ enum ModelWeightNormalizer {
         try preserveOriginal(original, named: configURL.lastPathComponent, beside: configURL)
 
         let writer = try FileHandle(forWritingTo: configURL)
+        defer { try? writer.close() }
         try writer.seek(toOffset: 0)
         try writer.write(contentsOf: normalized)
         try writer.truncate(atOffset: UInt64(normalized.count))
         try writer.synchronize()
-        try writer.close()
     }
 
     private static func normalizeKeys(in dictionary: inout [String: Any]) throws -> Bool {

@@ -101,8 +101,10 @@ final class ChatController {
         let store = ModelStore()
         modelStore = store
         runtime = EngineRuntime(modelStore: store)
-        let saved = UserDefaults.standard.string(forKey: Keys.selectedModelID)
-            ?? Keys.Defaults.selectedModelID
+        let saved = Self.migratedSelectionID(
+            UserDefaults.standard.string(forKey: Keys.selectedModelID)
+                ?? Keys.Defaults.selectedModelID,
+            isUsable: { store.isUsableLocalSelection($0) })
         if saved == appleIntelligenceEngineID || store.isUsableLocalSelection(saved) {
             selectedModelID = saved
         } else {
@@ -114,6 +116,18 @@ final class ChatController {
                 appleIntelligenceAvailable: AppleIntelligenceEngine.isAvailable,
                 usableLocalModelIDs: usable)
         }
+    }
+
+    nonisolated static func migratedSelectionID(
+        _ id: String,
+        isUsable: (String) -> Bool
+    ) -> String {
+        if !isUsable(id),
+           let variant = MLXStreamedInstall.variant(forSourceModelID: id),
+           isUsable(variant.modelID) {
+            return variant.modelID
+        }
+        return id
     }
 
     /// Fallback engine when the selected local model is missing, deleted, or ejected:
@@ -143,10 +157,16 @@ final class ChatController {
             usableLocalModelIDs: usable)
     }
 
+    func isModelOrSiblingSelected(_ id: String) -> Bool {
+        selectedModelID == id
+            || MLXStreamedInstall.variant(forStreamedModelID: selectedModelID)?.sourceModelID == id
+            || MLXStreamedInstall.variant(forSourceModelID: selectedModelID)?.modelID == id
+    }
+
     func handleModelDeleted(_ id: String) {
         runtime.modelDeleted(id)
-        let selectionMatchesDeleted = selectedModelID == id
-            || MLXStreamedInstall.variant(forStreamedModelID: selectedModelID)?.sourceModelID == id
+        let selectionMatchesDeleted = isModelOrSiblingSelected(id)
+            && (selectedModelID == id || !modelStore.isAvailable(selectedModelID))
         if selectionMatchesDeleted, !isStreaming {
             selectedModelID = fallbackModelID(excluding: selectedModelID)
         }
@@ -186,6 +206,11 @@ final class ChatController {
     /// Whether the selected model's chat template can disable thinking per turn.
     var selectedModelSupportsThinkingToggle: Bool {
         modelStore.model(for: selectedModelID)?.supportsThinkingToggle == true
+    }
+
+    /// Whether the header shows the thinking effort selector for the selected model.
+    var selectedModelSupportsThinkingEffort: Bool {
+        modelStore.model(for: selectedModelID)?.supportsThinkingEffort == true
     }
 
     /// Whether the composer shows the attachment control for the selected model.
@@ -439,6 +464,7 @@ final class ChatController {
             var sawContent = false
             do {
                 let engine = try await self.runtime.engine(for: modelID)
+                try Task.checkCancellation()
                 guard self.activeTurnToken == turnToken else { return }
                 self.runtime.beginGenerating(id: modelID)
                 self.startFlushLoop(turnToken: turnToken)
@@ -475,6 +501,7 @@ final class ChatController {
                     case .thinkingReclassified:
                         self.thinkingBuffer = ""
                         self.thinkingCharacterCount = 0
+                        thinkStartedAt = nil
                         assistant.thinkingSeconds = nil
                         self.isInThinkPhase = false
                     case .completed(let tokensPerSecond):
@@ -487,6 +514,12 @@ final class ChatController {
                 if self.activeTurnToken == turnToken {
                     self.setErrorBanner(error.localizedDescription)
                 }
+            }
+            if self.activeTurnToken == turnToken,
+               !sawContent,
+               let start = thinkStartedAt,
+               assistant.thinkingSeconds == nil {
+                assistant.thinkingSeconds = Date.now.timeIntervalSince(start)
             }
             self.finishTurn(in: conversation, turnToken: turnToken)
         }
@@ -525,6 +558,10 @@ final class ChatController {
         streamingMessageID = nil
         isInThinkPhase = false
         activeMessage = nil
+        contentBuffer = ""
+        thinkingBuffer = ""
+        contentCharacterCount = 0
+        thinkingCharacterCount = 0
         generationTask = nil
     }
 

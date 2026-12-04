@@ -1,5 +1,4 @@
 import Foundation
-import MLXVLM
 
 /// A model the app can download or register and run. Standard MLX model IDs are
 /// Hugging Face repository IDs; streamed installs use a stable app-local ID.
@@ -145,10 +144,26 @@ struct CatalogModel: Identifiable, Hashable, Codable {
 
     var supportsThinkingToggle: Bool { thinking?.toggleable == true }
 
+    var supportsThinkingEffort: Bool { thinking == .inklingFrames }
+
     /// SSD-streamed backends bound their KV cache via the SSD runtime setting (4K–32K)
-    /// so the shared core and expert cache stay within low-memory targets.
+    /// when the variant supports a fixed context cap; otherwise the model's full context applies.
     var runtimeContextTokens: Int {
-        backend.isSSDStreamed ? StreamedMoEInstall.runtimeContextTokens : ctxTokens
+        switch backend {
+        case .mlx:
+            return ctxTokens
+        case .streamedMoE:
+            let variant = StreamedMoEInstall.variant(forStreamedModelID: id)
+            return StreamedMoERuntimeSettings.current(for: variant).contextTokens
+        case .mlxStreamed:
+            guard let variant = MLXStreamedInstall.variant(forStreamedModelID: id) else {
+                return StreamedMoEInstall.runtimeContextTokens
+            }
+            if !variant.supportsFixedContextCap {
+                return ctxTokens
+            }
+            return MLXStreamedInstall.currentContextTokens(for: variant)
+        }
     }
 
     /// Disambiguates the ordinary MLX checkpoint from its SSD-streamed sibling
@@ -220,6 +235,10 @@ struct ModelFamily: Identifiable {
 enum ModelCatalog {
     /// Display order of the family cards in Manage Models.
     static let families: [ModelFamily] = [
+        ModelFamily(
+            id: "qwen4", name: "Qwen4", icon: "bubble.left.and.bubble.right",
+            blurb: "Qwen's 35B-A3B multimodal MoE with vision, hyper-connections, sparse attention, and 1M context. Run in memory through MLX or stream routed experts and n-gram tables from SSD.",
+            badges: [.new, .thinking, .recommended, .vision]),
         ModelFamily(
             id: "inkling2", name: "Inkling 2", icon: "sparkles",
             blurb: "Thinking Machines' looped MoE model with 1M context, vision, and always-on reasoning. Inkling 2 Mini 4-bit runs in memory through MLX or streams routed experts from SSD.",
@@ -297,6 +316,7 @@ enum ModelCatalog {
         if name.hasPrefix("Inkling") { return "inkling2" }
         if name.hasPrefix("Flint") { return "flint" }
         if name.hasPrefix("LFM2.5") { return "lfm25" }
+        if name.hasPrefix("Qwen4") { return "qwen4" }
         if name.hasPrefix("Qwen3.6") { return "qwen36" }
         if name.hasPrefix("Qwen3.5") { return "qwen35" }
         if name.hasPrefix("Ornith") { return "ornith" }
@@ -315,6 +335,22 @@ enum ModelCatalog {
     /// Curated entries. Repos, sizes, `max_position_embeddings`, and MLX architecture
     /// support (LLMTypeRegistry / VLMTypeRegistry at mlx-swift-lm 3.33.0) verified against HF/source.
     static let models: [CatalogModel] = [
+        CatalogModel(
+            id: MLXStreamedInstall.qwen4_35B_A3B_4Bit.sourceModelID, displayName: "Qwen4 35B A3B",
+            sizeGB: 32.16, ctxTokens: 1_048_576, quantLabel: "4-bit MoE", category: .general,
+            blurb: "Multimodal hybrid MoE with vision, hyper-connections, sparse attention, and 1M context. Use standard MLX or enable SSD streaming on the same download.",
+            extraEOSTokens: ["<|im_end|>", "<|endoftext|>"],
+            thinking: .thinkTags(startsInside: true, toggleable: true),
+            supportsVision: true),
+        CatalogModel(
+            id: MLXStreamedInstall.qwen4_35B_A3B_4Bit.modelID, displayName: "Qwen4 35B A3B",
+            sizeGB: 32.16, ctxTokens: 1_048_576, quantLabel: "4-bit · SSD", category: .general,
+            blurb: "Streams Qwen4's routed experts and 11.5 GB n-gram table from the shared MLX download. Vision loads on demand when you attach an image.",
+            extraEOSTokens: ["<|im_end|>", "<|endoftext|>"],
+            thinking: .thinkTags(startsInside: true, toggleable: true),
+            supportsVision: true,
+            backend: .mlxStreamed,
+            sourceRepoID: MLXStreamedInstall.qwen4_35B_A3B_4Bit.sourceModelID),
         CatalogModel(
             id: MLXStreamedInstall.inkling2Mini4Bit.sourceModelID, displayName: "Inkling 2 Mini 4-bit",
             sizeGB: 17.31, ctxTokens: 1_048_576, quantLabel: "4-bit MoE", category: .general,
@@ -593,6 +629,9 @@ enum ModelCatalog {
     static func applyingKnownCapabilities(to model: CatalogModel, configJSON: Data? = nil) -> CatalogModel {
         let id = model.id.lowercased()
         let configCtx = model.category == .imported ? configContextTokens(from: configJSON) : nil
+        let upgradedVision =
+            model.supportsVision
+            || (configJSON.map { ModelSupport.visionCapable(configJSON: $0) } ?? false)
         let contextTokens: Int
         let extraEOSTokens: Set<String>
         let thinking: ThinkingConfig?
@@ -615,13 +654,17 @@ enum ModelCatalog {
             thinking = .inklingFrames
         } else if let type = modelType(from: configJSON),
                   let inferred = thinkingConfig(forModelType: type) {
-            let isPrism = type == PrismHadamardQwen35.modelType
+            let isPrism = type == "prism_hadamard_qwen35"
             let isInkling = Inkling2.modelTypes.contains(type)
+            let isQwen4 = Qwen4MoE.modelTypes.contains(type)
             let isGemma4 = type.hasPrefix("gemma4")
             let usesLongContext = isPrism || type.hasPrefix("qwen3_5") || isGemma4
             if isInkling {
                 contextTokens = max(model.ctxTokens, 1_048_576)
                 extraEOSTokens = ["<|content_model_end_sampling|>"]
+            } else if isQwen4 {
+                contextTokens = max(model.ctxTokens, 1_048_576)
+                extraEOSTokens = ["<|im_end|>", "<|endoftext|>"]
             } else if isGemma4 {
                 contextTokens = max(max(model.ctxTokens, 262_144), configCtx ?? 0)
                 extraEOSTokens = ["<turn|>"]
@@ -635,6 +678,8 @@ enum ModelCatalog {
             contextTokens = configCtx
             extraEOSTokens = []
             thinking = model.thinking
+        } else if upgradedVision != model.supportsVision {
+            return model.withSupportsVision(upgradedVision)
         } else {
             return model
         }
@@ -649,7 +694,7 @@ enum ModelCatalog {
             blurb: model.blurb,
             extraEOSTokens: model.extraEOSTokens.union(extraEOSTokens),
             thinking: thinking,
-            supportsVision: model.supportsVision,
+            supportsVision: upgradedVision,
             backend: model.backend,
             sourceSubfolder: model.sourceSubfolder,
             sourceRepoID: model.sourceRepoID,
@@ -670,8 +715,8 @@ enum ModelCatalog {
         switch type {
         // LFM3 text models and Spark open <think> in the template; LFM3-Omni is
         // non-reasoning.
-        case "qwen3_5", "qwen3_5_moe", "qwen3_5_text", PrismHadamardQwen35.modelType, "lfm3",
-             Spark25.modelType:
+        case "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen4_moe", "qwen4_exp",
+             "prism_hadamard_qwen35", "lfm3", Spark25.modelType:
             return .thinkTags(startsInside: true, toggleable: true)
         case "qwen3", "qwen3_moe":
             return .thinkTags(toggleable: true)

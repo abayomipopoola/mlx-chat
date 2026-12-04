@@ -192,16 +192,69 @@ import TurboFieldfare
         #expect(start == .reset)
     }
 
+    @Test func systemPrefixOnlyCacheResumesAcrossConversationsWithoutRewind() {
+        let prewarmed = makeCache(
+            conversationID: conversationA,
+            systemPrompt: "Be concise.",
+            thinkingEnabled: true,
+            kvTokenIDs: cachedIDs,
+            isSystemPrefixOnly: true)
+
+        let start = StreamedMoEKVReusePolicy.start(
+            newPromptIDs: continuation,
+            cache: prewarmed,
+            conversationID: conversationB,
+            systemPrompt: "Be concise.",
+            thinkingEnabled: true,
+            allowsRewind: false)
+        #expect(start == .resume(cachedPromptTokens: cachedIDs.count))
+    }
+
+    @Test func systemPrefixOnlyCacheResetsOnPromptThinkingOrTokenMismatch() {
+        let prewarmed = makeCache(
+            conversationID: conversationA,
+            systemPrompt: "Be concise.",
+            thinkingEnabled: true,
+            kvTokenIDs: cachedIDs,
+            isSystemPrefixOnly: true)
+
+        #expect(StreamedMoEKVReusePolicy.start(
+            newPromptIDs: continuation,
+            cache: prewarmed,
+            conversationID: conversationB,
+            systemPrompt: "Different prompt.",
+            thinkingEnabled: true,
+            allowsRewind: false) == .reset)
+
+        #expect(StreamedMoEKVReusePolicy.start(
+            newPromptIDs: continuation,
+            cache: prewarmed,
+            conversationID: conversationB,
+            systemPrompt: "Be concise.",
+            thinkingEnabled: false,
+            allowsRewind: false) == .reset)
+
+        #expect(StreamedMoEKVReusePolicy.start(
+            newPromptIDs: [1, 2, 99, 4, 5, 6],
+            cache: prewarmed,
+            conversationID: conversationB,
+            systemPrompt: "Be concise.",
+            thinkingEnabled: true,
+            allowsRewind: false) == .reset)
+    }
+
     private func makeCache(
         conversationID: UUID? = nil,
         systemPrompt: String = "Be concise.",
         thinkingEnabled: Bool = true,
-        kvTokenIDs: [Int32]
+        kvTokenIDs: [Int32],
+        isSystemPrefixOnly: Bool = false
     ) -> StreamedMoEKVCacheState {
         StreamedMoEKVCacheState(
             conversationID: conversationID ?? conversationA,
             systemPrompt: systemPrompt,
             thinkingEnabled: thinkingEnabled,
-            kvTokenIDs: kvTokenIDs)
+            kvTokenIDs: kvTokenIDs,
+            isSystemPrefixOnly: isSystemPrefixOnly)
     }
 }

@@ -352,24 +352,89 @@ enum MathPreprocessor {
         return line.contains("=") || line.first == "\\"
     }
 
-    /// Models sometimes emit equations inside fences. Two shapes are rescued:
+    /// Models sometimes emit equations inside fences. Two shapes are rescued
+    /// outside outer fenced code blocks:
     /// - ```math / ```latex / ```tex — the whole body is LaTeX
     /// - ```text (or bare ```) whose entire body is a single `$…$` span
     private static func convertMathFences(_ text: String) -> String {
-        var output = text
-        output = output.replacing(
-            /(?m)^```[ \t]*(?:math|latex|tex)[ \t]*\r?\n([\s\S]{1,2000}?)\r?\n```[ \t]*\r?$/
-        ) { match in
-            var latex = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            latex = latex.trimmingCharacters(in: CharacterSet(charactersIn: "$"))
-            return displayImage(latex)
+        guard text.contains("```") else { return text }
+        let slices = lineSlices(in: text)
+        var result = ""
+        result.reserveCapacity(text.count)
+        var outerFence: (marker: Character, minimumLength: Int)?
+        var lineIndex = 0
+
+        while lineIndex < slices.count {
+            let line = slices[lineIndex]
+            let content = text[line.contentRange]
+
+            if let currentFence = outerFence {
+                result += text[line.fullRange]
+                if isClosingFence(
+                    content,
+                    marker: currentFence.marker,
+                    minimumLength: currentFence.minimumLength)
+                {
+                    outerFence = nil
+                }
+                lineIndex += 1
+                continue
+            }
+
+            if let isExplicitMath = matchMathFenceOpening(content) {
+                var closeIndex: Int?
+                var scan = lineIndex + 1
+                while scan < slices.count {
+                    if text[slices[scan].contentRange].wholeMatch(of: /^```[ \t]*$/) != nil {
+                        closeIndex = scan
+                        break
+                    }
+                    scan += 1
+                }
+                if let closeIndex, closeIndex > lineIndex + 1 {
+                    let bodyStart = slices[lineIndex + 1].fullRange.lowerBound
+                    let bodyEnd = slices[closeIndex - 1].contentRange.upperBound
+                    let body = String(text[bodyStart..<bodyEnd])
+                    let trailingNewline = text[slices[closeIndex].fullRange].hasSuffix("\n") ? "\n" : ""
+                    if isExplicitMath {
+                        if !body.isEmpty, body.count <= 2_000 {
+                            var latex = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                            latex = latex.trimmingCharacters(in: CharacterSet(charactersIn: "$"))
+                            result += displayImage(latex) + trailingNewline
+                            lineIndex = closeIndex + 1
+                            continue
+                        }
+                    } else if closeIndex == lineIndex + 2,
+                              let match = body.wholeMatch(
+                                of: /^[ \t]*\$\$?([^$\r\n]{1,300}?)\$\$?[ \t]*$/) {
+                        result += displayImage(String(match.1)) + trailingNewline
+                        lineIndex = closeIndex + 1
+                        continue
+                    }
+                }
+                outerFence = ("`", 3)
+                result += text[line.fullRange]
+                lineIndex += 1
+                continue
+            }
+
+            if let opening = openingFence(in: content) {
+                outerFence = (opening.marker, opening.length)
+            }
+            result += text[line.fullRange]
+            lineIndex += 1
         }
-        output = output.replacing(
-            /(?m)^```[ \t]*(?:text)?[ \t]*\r?\n[ \t]*\$\$?([^$\r\n]{1,300}?)\$\$?[ \t]*\r?\n```[ \t]*\r?$/
-        ) { match in
-            displayImage(String(match.1))
+        return result
+    }
+
+    private static func matchMathFenceOpening(_ line: Substring) -> Bool? {
+        if line.wholeMatch(of: /^```[ \t]*(?:math|latex|tex)[ \t]*$/) != nil {
+            return true
         }
-        return output
+        if line.wholeMatch(of: /^```[ \t]*(?:text)?[ \t]*$/) != nil {
+            return false
+        }
+        return nil
     }
 
     private static func transform(_ text: String) -> String {
@@ -383,7 +448,7 @@ enum MathPreprocessor {
             math(String(match.1), display: isStandalone(output, match.range))
         }
         output = output.replacing(/(?s)\\\((.{1,300}?)\\\)/) { match in
-            inlineMath(String(match.1))
+            inlineImage(String(match.1))
         }
         output = replacingSingleDollarMath(in: output)
         output = wrapUnicodeBigOperators(output)
@@ -551,7 +616,7 @@ enum MathPreprocessor {
     /// embedded in a text line must stay inline on that line, not break into a
     /// centered block. Only a span alone on its own line(s) becomes display.
     private static func math(_ latex: String, display: Bool) -> String {
-        display ? displayMath(latex) : inlineMath(latex)
+        display ? displayImage(latex) : inlineImage(latex)
     }
 
     /// True when the span is the only non-whitespace content on its line(s) —
@@ -564,18 +629,10 @@ enum MathPreprocessor {
             && text[range.upperBound..<lineEnd].allSatisfy(" \t\r".contains)
     }
 
-    private static func displayMath(_ latex: String) -> String {
-        displayImage(latex)
-    }
-
-    private static func inlineMath(_ latex: String) -> String {
-        inlineImage(latex)
-    }
-
     private static func convertBareBoxed(_ text: String) -> String {
         var rest = text
         var result = ""
-        while let (_, range) = firstBoxed(in: rest) {
+        while let range = firstBoxed(in: rest) {
             result += rest[..<range.lowerBound] + inlineImage(String(rest[range]))
             rest = String(rest[range.upperBound...])
         }
@@ -583,9 +640,9 @@ enum MathPreprocessor {
     }
 
     /// Locates the first `\boxed{X}` span, walking nested braces so X may itself
-    /// contain `{…}`. Returns X and the full span's range, or nil when absent
-    /// or unbalanced.
-    private static func firstBoxed(in text: String) -> (inner: String, range: Range<String.Index>)? {
+    /// contain `{…}`. Returns the full span's range, or nil when absent or
+    /// unbalanced.
+    private static func firstBoxed(in text: String) -> Range<String.Index>? {
         guard let start = text.range(of: #"\boxed{"#) else { return nil }
         var depth = 1
         var index = start.upperBound
@@ -599,7 +656,7 @@ enum MathPreprocessor {
             index = text.index(after: index)
         }
         guard depth == 0 else { return nil }
-        return (String(text[start.upperBound..<index]), start.lowerBound..<text.index(after: index))
+        return start.lowerBound..<text.index(after: index)
     }
 
     /// Maps ASCII letters to their MATHEMATICAL ITALIC code points, leaving

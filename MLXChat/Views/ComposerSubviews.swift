@@ -110,7 +110,8 @@ private struct DownloadStatusRow: View {
 
     var body: some View {
         let model = chat.modelStore.model(for: modelID)
-        let fraction = chat.modelStore.downloadProgress[modelID] ?? 0
+        let progressKey = MLXStreamedInstall.variant(forStreamedModelID: modelID)?.sourceModelID ?? modelID
+        let fraction = chat.modelStore.downloadProgress[progressKey] ?? 0
         statusRow {
             HStack(spacing: 10) {
                 ProgressView(value: fraction)

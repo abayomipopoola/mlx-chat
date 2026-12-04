@@ -29,9 +29,10 @@ struct ModelRow: View {
         isStreamedAvailable: Bool,
         isStreamedDownloading: Bool
     ) -> Bool {
-        let supported = StreamedMoEInstall.supportsSSDStreaming(sourceModelID: sourceModelID)
-            || MLXStreamedInstall.supportsSSDStreaming(sourceModelID: sourceModelID)
-        return supported && !isStreamedAvailable && !isStreamedDownloading
+        (StreamedMoEInstall.supportsSSDStreaming(sourceModelID: sourceModelID)
+            || MLXStreamedInstall.supportsSSDStreaming(sourceModelID: sourceModelID))
+            && !isStreamedAvailable
+            && !isStreamedDownloading
     }
 
     private var store: ModelStore { chat.modelStore }
@@ -44,12 +45,16 @@ struct ModelRow: View {
             ?? (isAvailable ? store.unsupportedReason(for: model.id) : nil)
         let downloadError = store.downloadError(for: model.id)
         let progress: Double? = {
-            if let direct = store.downloadProgress[model.id] { return direct }
-            if let variant = MLXStreamedInstall.variant(forStreamedModelID: model.id),
-               store.isMLXStreamedEnabled(model.id) {
-                return store.downloadProgress[variant.sourceModelID]
+            if let variant = MLXStreamedInstall.variant(forStreamedModelID: model.id) {
+                return store.isMLXStreamedEnabled(model.id)
+                    ? store.downloadProgress[variant.sourceModelID]
+                    : nil
             }
-            return nil
+            if MLXStreamedInstall.supportsSSDStreaming(sourceModelID: model.id),
+               store.isMLXSourceDisabled(model.id) {
+                return nil
+            }
+            return store.downloadProgress[model.id]
         }()
         let streamedRemovalKind = model.backend == .streamedMoE
             ? store.streamedModelRemovalKind(for: model.id)
@@ -116,6 +121,7 @@ struct ModelRow: View {
                 unsupportedReason: reason,
                 progress: progress,
                 streamedRemovalKind: streamedRemovalKind,
+                willTrashOnDelete: store.willTrashFilesOnDelete(model.id),
                 onDelete: onDelete,
                 onDownload: onDownload,
                 onAddStreamed: canAddStreamed ? (onAddStreamed ?? onDownload) : nil,
@@ -142,6 +148,7 @@ private struct ModelAvailabilityControl: View {
     let unsupportedReason: String?
     let progress: Double?
     let streamedRemovalKind: StreamedModelRemovalKind?
+    let willTrashOnDelete: Bool
     let onDelete: () -> Void
     let onDownload: (() -> Void)?
     let onAddStreamed: (() -> Void)?
@@ -210,8 +217,7 @@ private struct ModelAvailabilityControl: View {
                         "Manage streamed install for \(model.displayName)")
                 }
                 Button(role: .destructive, action: onDelete) {
-                    Image(systemName: (streamedRemovalKind == .external || model.backend == .mlxStreamed)
-                        ? "xmark.circle" : "trash")
+                    Image(systemName: willTrashOnDelete ? "trash" : "xmark.circle")
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
@@ -257,7 +263,12 @@ private struct ModelAvailabilityControl: View {
     }
 
     private var removalHelp: String {
-        if model.backend == .mlxStreamed { return "Disable SSD-streamed mode" }
+        if model.backend == .mlxStreamed && !willTrashOnDelete {
+            return "Disable SSD-streamed mode"
+        }
+        if model.backend == .mlx && !willTrashOnDelete {
+            return "Remove Standard MLX mode"
+        }
         switch streamedRemovalKind {
         case .managed: return "Move managed install to Trash"
         case .external: return "Forget external install"
@@ -266,7 +277,12 @@ private struct ModelAvailabilityControl: View {
     }
 
     private var removalAccessibilityLabel: String {
-        if model.backend == .mlxStreamed { return "Disable SSD-streamed mode for \(model.displayName)" }
+        if model.backend == .mlxStreamed && !willTrashOnDelete {
+            return "Disable SSD-streamed mode for \(model.displayName)"
+        }
+        if model.backend == .mlx && !willTrashOnDelete {
+            return "Remove Standard MLX mode for \(model.displayName)"
+        }
         switch streamedRemovalKind {
         case .managed: return "Move \(model.displayName) to Trash"
         case .external: return "Forget external install for \(model.displayName)"

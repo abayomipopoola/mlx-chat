@@ -16,7 +16,6 @@ struct TwoGenerationCache<Key: Hashable, Value> {
 
     var currentCount: Int { current.count }
     var previousCount: Int { previous.count }
-    var count: Int { current.count + previous.count }
 
     mutating func value(forKey key: Key) -> Value? {
         if let value = current[key] {
@@ -36,11 +35,6 @@ struct TwoGenerationCache<Key: Hashable, Value> {
         }
         previous.removeValue(forKey: key)
         current[key] = value
-    }
-
-    mutating func removeAll() {
-        current.removeAll()
-        previous.removeAll()
     }
 }
 

@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import MLX
-import MLXNN
 
 // MARK: - Streaming configuration, stats, and errors
 
@@ -54,9 +53,10 @@ public struct Inkling2StreamingConfig: Sendable, Equatable {
     ) -> [Int] {
         let minSlots = max(1, textConfig.expertsPerToken)
         let coreRange = textConfig.loop?.core
+        let effectiveLoopWeighted = loopWeighted && budgetSlots < textConfig.experts
         return (0 ..< textConfig.hiddenLayers).map { layer in
             let isCore = coreRange?.contains(layer) ?? false
-            let raw = (loopWeighted && coreRange != nil && !isCore) ? (budgetSlots / 2) : budgetSlots
+            let raw = (effectiveLoopWeighted && coreRange != nil && !isCore) ? (budgetSlots / 2) : budgetSlots
             return max(minSlots, min(raw, textConfig.experts))
         }
     }
@@ -608,7 +608,7 @@ final class Inkling2AlignedShardReader: @unchecked Sendable {
 
         guard !workItems.isEmpty else { return (0, 0) }
 
-        if workItems.count == 1 || maxWorkers <= 1 || (!bypassPageCache && totalBytes < 2 * 1024 * 1024) {
+        if workItems.count == 1 || maxWorkers <= 1 || (!bypassPageCache && totalBytes < 512 * 1024) {
             var rawTotal: UInt64 = 0
             var alignedTotal: UInt64 = 0
             let bounce = activeBuffers.first
@@ -628,10 +628,9 @@ final class Inkling2AlignedShardReader: @unchecked Sendable {
         }
 
         workItems.sort { $0.byteCount > $1.byteCount }
-        let sizeWorkers = max(1, (totalBytes + (2 * 1024 * 1024 - 1)) / (2 * 1024 * 1024))
         let workerCount = bypassPageCache
             ? min(activeBuffers.count, workItems.count)
-            : min(maxWorkers, min(workItems.count, sizeWorkers))
+            : min(maxWorkers, workItems.count)
         var perWorkerRaw = [UInt64](repeating: 0, count: workerCount)
         var perWorkerAligned = [UInt64](repeating: 0, count: workerCount)
         var perWorkerError = [Error?](repeating: nil, count: workerCount)
@@ -1136,6 +1135,15 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
     // Per-pass LRU partitioning (used only when policy == .perPassLRU && effectivePassCap >= topK && passes > 1)
     private let perPassActive: Bool
     private let passCap: Int
+    // Full identity cache fast path: slot e always holds expert e; once every expert is loaded,
+    // decode skips CPU routing readback and GPU reader barriers completely.
+    private let isIdentityFullCache: Bool
+    private var loadedExpertCount: Int = 0
+    private var allExpertsResident: Bool = false
+
+    var isAllExpertsResident: Bool {
+        lock.withLock { allExpertsResident }
+    }
 
     init(
         layer: Int,
@@ -1170,6 +1178,7 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
         self.slotCapacity = usePerPass ? (computedPassCap * corePasses) : effectiveSlots
         self.policy = usePerPass ? .perPassLRU : (policy == .perPassLRU ? .sharedLRU : policy)
         self.protectedCap = self.slotCapacity / 2
+        self.isIdentityFullCache = !usePerPass && self.slotCapacity == textConfig.experts
 
         let s = self.slotCapacity
         self.buffers = try Inkling2SlotBufferSet(slotCount: s, meta: meta)
@@ -1218,6 +1227,27 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
         }
     }
 
+    /// When configured as a full identity cache (`slotCapacity == numExperts`), eagerly
+    /// reads all experts in contiguous coalesced slices once at load time so decode enters
+    /// the zero-sync GPU fast path from token 0 (never blocked by unrouted rare experts).
+    func preloadAllExpertsIfIdentity() throws {
+        guard isIdentityFullCache else { return }
+        var readTasks: [Inkling2AlignedShardReader.ReadTask] = []
+        readTasks.reserveCapacity(numExperts * 6)
+        for expert in 0 ..< numExperts {
+            buffers.appendReadTasks(forExpert: expert, intoSlot: expert, meta: meta, tasks: &readTasks)
+        }
+        _ = try reader.readSlicesConcurrently(readTasks)
+        lock.withLock {
+            guard !closed else { return }
+            for expert in 0 ..< numExperts {
+                tickCounter &+= 1
+                commitLoadedSlotLocked(expert, expert: expert, pass: 0)
+                buffers.updateGlobalScale(slot: expert, expert: expert, meta: meta)
+            }
+        }
+    }
+
     func recordError(_ error: Error) {
         owner?.recordError(error)
     }
@@ -1231,6 +1261,8 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
             expertToSlotTable.indices.forEach { expertToSlotTable[$0] = -1 }
             isProtectedSlot.indices.forEach { isProtectedSlot[$0] = false }
             protectedCount = 0
+            loadedExpertCount = 0
+            allExpertsResident = false
             return r
         }
         if let readerToSync {
@@ -1240,58 +1272,25 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
 
     // MARK: - Decode Forward
 
-    func decode(
+    private func runDecodeMoE(
         _ x: MLXArray,
-        indices: MLXArray,
+        slotIndices: MLXArray,
         weights: MLXArray,
         residual: MLXArray,
         state: MLXArray,
         convolutionWeight: MLXArray,
-        pass: Int
-    ) throws -> (MLXArray, MLXArray) {
-        owner?.releasePrefillStagingIfAllocated()
-
-        let priorReader = lock.withLock { () -> MLXArray? in
-            let r = lastReader
-            lastReader = nil
-            return r
-        }
-        // GPU reader synchronization barrier: wait for BOTH prior layer readers AND router indices.
-        if let priorReader {
-            eval(priorReader, indices)
-        } else {
-            eval(indices)
-        }
-
-        let indicesU32 = indices.dtype == .uint32 ? indices : indices.asType(.uint32)
-        let rawIndices = indicesU32.asData(access: .noCopy)
-        let expectedCount = indicesU32.size
-        let (slotIDs, guTensors, dnTensors): ([UInt32], Inkling2ExpertTensors, Inkling2ExpertTensors) = try {
-            if rawIndices.data.count >= expectedCount * MemoryLayout<UInt32>.stride {
-                return try rawIndices.data.withUnsafeBytes { rawBuf in
-                    let typed = rawBuf.bindMemory(to: UInt32.self)
-                    return try prepareSlots(
-                        for: UnsafeBufferPointer(rebasing: typed.prefix(expectedCount)),
-                        pass: pass)
-                }
-            }
-            let fallback = indicesU32.asArray(UInt32.self)
-            return try prepareSlots(for: fallback, pass: pass)
-        }()
-        let slotIndices = slotIDs.withUnsafeBufferPointer { ptr in
-            MLXArray(ptr, indices.shape)
-        }
-
+        guTensors: Inkling2ExpertTensors,
+        dnTensors: Inkling2ExpertTensors
+    ) -> (MLXArray, MLXArray) {
         let dims = meta.down.outputDims
         let hidden = meta.gateUp.outputDims / 2
-        let (outHidden, outState): (MLXArray, MLXArray)
         if slotIndices.size < 64, slotIndices.dim(-1) <= 32, hidden % 4 == 0, dims % 2 == 0,
            guTensors.supportsFusedDecode(inputDims: dims),
            dnTensors.supportsFusedDecode(inputDims: hidden)
         {
             let activations = inkling2ExpertGateUp(
                 x, experts: guTensors, indices: slotIndices, softcaps: softcaps)
-            (outHidden, outState) = inkling2ExpertDown(
+            return inkling2ExpertDown(
                 activations, experts: dnTensors, indices: slotIndices, weights: weights,
                 residual: residual, state: state, convolutionWeight: convolutionWeight)
         } else {
@@ -1312,12 +1311,88 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
                 mode: dnTensors.format.mode, globalScale: dnTensors.globalScale,
                 sortedIndices: false)
                 .reshaped(slotIndices.shape + [dims])
-            (outHidden, outState) = inkling2ExpertEpilogue(
+            return inkling2ExpertEpilogue(
                 outputs: down, weights: weights, residual: residual, state: state,
                 convolutionWeight: convolutionWeight)
         }
+    }
+
+    func decode(
+        _ x: MLXArray,
+        indices: MLXArray,
+        weights: MLXArray,
+        residual: MLXArray,
+        state: MLXArray,
+        convolutionWeight: MLXArray,
+        pass: Int
+    ) throws -> (MLXArray, MLXArray) {
+        owner?.releasePrefillStagingIfAllocated()
+
+        // Zero-sync identity fast path: once all experts are resident in identity slots (slot e == expert e),
+        // dispatch GPU kernels directly with zero eval(indices) and zero priorReader barrier.
+        if let (guTensors, dnTensors) = lock.withLock({ () -> (Inkling2ExpertTensors, Inkling2ExpertTensors)? in
+            guard !closed, allExpertsResident else { return nil }
+            return buffers.makeTensors(meta: meta)
+        }) {
+            owner?.recordStats(
+                requests: indices.size,
+                hits: indices.size,
+                misses: 0,
+                rawBytes: 0,
+                alignedBytes: 0,
+                ioNanoseconds: 0)
+            let slotIndices = indices.dtype == .uint32 ? indices : indices.asType(.uint32)
+            let (outHidden, outState) = runDecodeMoE(
+                x,
+                slotIndices: slotIndices,
+                weights: weights,
+                residual: residual,
+                state: state,
+                convolutionWeight: convolutionWeight,
+                guTensors: guTensors,
+                dnTensors: dnTensors)
+            lock.withLock {
+                guard !closed else { return }
+                lastReader = outHidden
+            }
+            return (outHidden, outState)
+        }
+
+        // Partial-cache path: evaluate ONLY router indices; defer priorReader sync until a real miss occurs.
+        eval(indices)
+
+        let indicesU32 = indices.dtype == .uint32 ? indices : indices.asType(.uint32)
+        let rawIndices = indicesU32.asData(access: .noCopy)
+        let expectedCount = indicesU32.size
+        let (slotIDs, guTensors, dnTensors): ([UInt32], Inkling2ExpertTensors, Inkling2ExpertTensors) = try {
+            if rawIndices.data.count >= expectedCount * MemoryLayout<UInt32>.stride {
+                return try rawIndices.data.withUnsafeBytes { rawBuf in
+                    let typed = rawBuf.bindMemory(to: UInt32.self)
+                    return try prepareSlots(
+                        for: UnsafeBufferPointer(rebasing: typed.prefix(expectedCount)),
+                        pass: pass,
+                        syncPriorReader: true)
+                }
+            }
+            let fallback = indicesU32.asArray(UInt32.self)
+            return try prepareSlots(for: fallback, pass: pass, syncPriorReader: true)
+        }()
+        let slotIndices = slotIDs.withUnsafeBufferPointer { ptr in
+            MLXArray(ptr, indices.shape)
+        }
+
+        let (outHidden, outState) = runDecodeMoE(
+            x,
+            slotIndices: slotIndices,
+            weights: weights,
+            residual: residual,
+            state: state,
+            convolutionWeight: convolutionWeight,
+            guTensors: guTensors,
+            dnTensors: dnTensors)
 
         lock.withLock {
+            guard !closed else { return }
             lastReader = outHidden
         }
         return (outHidden, outState)
@@ -1764,7 +1839,8 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
         pass: Int
     ) {
         // Preserve pass-0 warm experts across multi-pass shared core caches so decode starts hot.
-        guard !isLoopCore || pass == 0 || perPassActive else { return }
+        // Full identity caches never evict, so every pass can safely warm-seed newly visited experts.
+        guard isIdentityFullCache || !isLoopCore || pass == 0 || perPassActive else { return }
 
         let targetCount = min(perPassActive ? passCap : slotCapacity, batchExperts.count)
         guard targetCount > 0 else { return }
@@ -1808,8 +1884,14 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
                     slotPinnedEpoch[existing] = eph
                     continue
                 }
-                guard let victim = chooseVictimSlotLocked(pass: effectivePass, pinEpoch: eph) else {
-                    break
+                let victim: Int
+                if isIdentityFullCache {
+                    victim = c.expert
+                } else {
+                    guard let chosen = chooseVictimSlotLocked(pass: effectivePass, pinEpoch: eph) else {
+                        break
+                    }
+                    victim = chosen
                 }
                 invalidateSlotLocked(victim, pass: effectivePass)
                 slotPinnedEpoch[victim] = eph
@@ -1864,16 +1946,18 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
 
     private func prepareSlots(
         for requestedExperts: [UInt32],
-        pass: Int
+        pass: Int,
+        syncPriorReader: Bool = false
     ) throws -> ([UInt32], Inkling2ExpertTensors, Inkling2ExpertTensors) {
         try requestedExperts.withUnsafeBufferPointer { buf in
-            try prepareSlots(for: buf, pass: pass)
+            try prepareSlots(for: buf, pass: pass, syncPriorReader: syncPriorReader)
         }
     }
 
     private func prepareSlots(
         for requestedExperts: UnsafeBufferPointer<UInt32>,
-        pass: Int
+        pass: Int,
+        syncPriorReader: Bool = false
     ) throws -> ([UInt32], Inkling2ExpertTensors, Inkling2ExpertTensors) {
         struct PendingLoad {
             let expert: Int
@@ -1886,6 +1970,7 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
         var hitsCount = 0
         var missesCount = 0
         var earlyResultTensors: (Inkling2ExpertTensors, Inkling2ExpertTensors)?
+        var priorReaderToSync: MLXArray?
 
         let earlyError = lock.withLock { () -> Error? in
             if closed {
@@ -1919,9 +2004,15 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
                 }
 
                 missesCount += 1
-                guard let victimSlot = chooseVictimSlotLocked(pass: effectivePass, pinEpoch: eph) else {
-                    return Inkling2StreamingError.invalidConfiguration(
-                        "No evictable slot at layer \(layer) (capacity=\(slotCapacity))")
+                let victimSlot: Int
+                if isIdentityFullCache {
+                    victimSlot = expert
+                } else {
+                    guard let chosen = chooseVictimSlotLocked(pass: effectivePass, pinEpoch: eph) else {
+                        return Inkling2StreamingError.invalidConfiguration(
+                            "No evictable slot at layer \(layer) (capacity=\(slotCapacity))")
+                    }
+                    victimSlot = chosen
                 }
 
                 // Invalidate old resident entry BEFORE SSD I/O so an error never leaves stale weights marked valid.
@@ -1934,6 +2025,9 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
             }
             if missesToLoad.isEmpty {
                 earlyResultTensors = buffers.makeTensors(meta: meta)
+            } else if syncPriorReader {
+                priorReaderToSync = lastReader
+                lastReader = nil
             }
             return nil
         }
@@ -1951,6 +2045,11 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
                 alignedBytes: 0,
                 ioNanoseconds: 0)
             return (assignedSlots, guTensors, dnTensors)
+        }
+
+        // Wait for any prior GPU reader of these slot buffers strictly before overwriting them.
+        if let priorReaderToSync {
+            eval(priorReaderToSync)
         }
 
         var readTasks: [Inkling2AlignedShardReader.ReadTask] = []
@@ -1972,15 +2071,19 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
         let ioNs = t1 &- t0
 
         // Mark all newly loaded slots valid ONLY after all tensors finished reading.
-        let (guTensors, dnTensors) = lock.withLock {
+        let commitResult: Result<(Inkling2ExpertTensors, Inkling2ExpertTensors), Error> = lock.withLock {
+            guard !closed else {
+                return .failure(Inkling2StreamingError.ioError(path: "closed-layer-cache", errno: EBADF))
+            }
             let effectivePass = min(pass, max(0, passes - 1))
             for item in missesToLoad {
                 tickCounter &+= 1
                 commitLoadedSlotLocked(item.slot, expert: item.expert, pass: effectivePass)
                 buffers.updateGlobalScale(slot: item.slot, expert: item.expert, meta: meta)
             }
-            return buffers.makeTensors(meta: meta)
+            return .success(buffers.makeTensors(meta: meta))
         }
+        let (guTensors, dnTensors) = try commitResult.get()
 
         owner?.recordStats(
             requests: requestedExperts.count,
@@ -2076,6 +2179,8 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
         let oldExpert = slotToExpert[slot]
         if oldExpert >= 0 {
             expertToSlotTable[tableBase(forPass: pass) + oldExpert] = -1
+            loadedExpertCount = max(0, loadedExpertCount - 1)
+            allExpertsResident = false
         }
         slotToExpert[slot] = -1
         if isProtectedSlot[slot] {
@@ -2085,12 +2190,18 @@ final class Inkling2LayerExpertCache: @unchecked Sendable {
     }
 
     private func commitLoadedSlotLocked(_ slot: Int, expert: Int, pass: Int) {
+        if slotToExpert[slot] == -1 {
+            loadedExpertCount += 1
+        }
         slotToExpert[slot] = expert
         lastUsedTick[slot] = tickCounter
         expertToSlotTable[tableBase(forPass: pass) + expert] = slot
         if isProtectedSlot[slot] {
             isProtectedSlot[slot] = false
             protectedCount -= 1
+        }
+        if isIdentityFullCache && loadedExpertCount == numExperts {
+            allExpertsResident = true
         }
     }
 }
@@ -2170,6 +2281,9 @@ final class Inkling2ExpertStreamer: @unchecked Sendable {
         if let firstLayer = builtLayers.first {
             try firstLayer.verifyZeroCopyAliasing()
         }
+        for layerCache in builtLayers {
+            try layerCache.preloadAllExpertsIfIdentity()
+        }
     }
 
     deinit {
@@ -2196,18 +2310,6 @@ final class Inkling2ExpertStreamer: @unchecked Sendable {
         }
 
         let desiredGeometry = Inkling2PrefillStagingGeometry(meta: meta)
-
-        if let existing = stagingLock.withLock({ () -> Inkling2PrefillStagingBuffer? in
-            guard let buf = stagingBuffer, buf.geometry == desiredGeometry else {
-                stagingBuffer = nil
-                hasStagingAllocation = false
-                return nil
-            }
-            return buf
-        }) {
-            return existing
-        }
-
         let perExpertBytes =
             meta.gateUp.weight.perExpertBytes
             + meta.gateUp.scales.perExpertBytes
@@ -2227,6 +2329,20 @@ final class Inkling2ExpertStreamer: @unchecked Sendable {
         let paddedActive = min(numExperts, ((activeExpertCount + 15) / 16) * 16 + 16)
         let ramCap = max(slotCapacity, ramBounded)
         let desiredSlots = min(numExperts, min(ramCap, max(slotCapacity, paddedActive)))
+
+        if let existing = stagingLock.withLock({ () -> Inkling2PrefillStagingBuffer? in
+            guard let buf = stagingBuffer,
+                  buf.geometry == desiredGeometry,
+                  buf.buffers.slotCount >= desiredSlots
+            else {
+                stagingBuffer = nil
+                hasStagingAllocation = false
+                return nil
+            }
+            return buf
+        }) {
+            return existing
+        }
 
         let created = try Inkling2PrefillStagingBuffer(
             geometry: desiredGeometry,

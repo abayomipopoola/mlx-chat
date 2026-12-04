@@ -11,7 +11,7 @@ import MLXNN
 
 // MARK: - Configuration
 
-struct Spark25Configuration: Codable, Sendable {
+struct Spark25Configuration: Decodable, Sendable {
     var vocabularySize: Int
     var hiddenSize: Int
     var hiddenLayers: Int
@@ -90,27 +90,6 @@ struct Spark25Configuration: Codable, Sendable {
                 forKey: .layerTypes, in: container,
                 debugDescription: "layer_types has \(layerTypes.count) entries for \(hiddenLayers) layers")
         }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(vocabularySize, forKey: .vocabularySize)
-        try container.encode(hiddenSize, forKey: .hiddenSize)
-        try container.encode(hiddenLayers, forKey: .hiddenLayers)
-        try container.encode(attentionHeads, forKey: .attentionHeads)
-        try container.encode(kvHeads, forKey: .kvHeads)
-        try container.encode(headDim, forKey: .headDim)
-        try container.encode(intermediateSize, forKey: .intermediateSize)
-        try container.encode(rmsNormEps, forKey: .rmsNormEps)
-        try container.encode(attentionBias, forKey: .attentionBias)
-        try container.encode(mlpBias, forKey: .mlpBias)
-        try container.encode(headwiseGate, forKey: .headwiseGate)
-        try container.encode(gateActivation, forKey: .gateActivation)
-        try container.encode("gelu", forKey: .hiddenActivation)
-        try container.encode(layerTypes, forKey: .layerTypes)
-        try container.encode(ropeParameters, forKey: .ropeParameters)
-        try container.encode(slidingWindow, forKey: .slidingWindow)
-        try container.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
     }
 
     func isSliding(_ layer: Int) -> Bool { layerTypes[layer] == "sliding_attention" }

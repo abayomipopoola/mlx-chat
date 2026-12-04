@@ -163,6 +163,94 @@ final class Inkling2StreamingTests: XCTestCase {
         print("INKLING2_OBSERVER_TEST: kernelPrefill=true nonKernelPrefill=true decode=true visits=\(expectedVisits.count) maxDiff=\(prefillDiff)")
     }
 
+    // MARK: - Opt-In Real Inkling 2 Thinking Budget Transition Probe
+
+    func testRealInkling2ThinkingBudgetTransition() async throws {
+        guard let probeDir = Self.envValue("INKLING2_BUDGET_PROBE_DIR"), !probeDir.isEmpty else {
+            return
+        }
+        let modelURL = URL(fileURLWithPath: probeDir, isDirectory: true)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: modelURL.appendingPathComponent("config.json").path),
+            "Missing config.json at \(modelURL.path)")
+
+        await Inkling2.register()
+        let previousCacheLimit = Memory.cacheLimit
+        defer {
+            Memory.cacheLimit = previousCacheLimit
+            Memory.clearCache()
+        }
+        Memory.cacheLimit = MLXEngine.activeBufferCacheLimit()
+
+        let configuration = ModelConfiguration(
+            directory: modelURL,
+            extraEOSTokens: ["<|content_model_end_sampling|>"])
+        let container = try await Inkling2.withStreamingLoad(nil) {
+            try await VLMModelFactory.shared.loadContainer(
+                from: HubDownloader(ModelStore.hubClient),
+                using: HuggingFaceTokenizerLoader(),
+                configuration: configuration)
+        }
+
+        let budgetedComponents = try await container.perform { context -> GenerationComponents in
+            XCTAssertEqual(
+                context.tokenizer.encode(text: "<|content_thinking|>", addSpecialTokens: false),
+                [200_008])
+            XCTAssertEqual(
+                context.tokenizer.encode(text: "<|end_message|>", addSpecialTokens: false),
+                [200_010])
+            XCTAssertEqual(
+                context.tokenizer.encode(
+                    text: "<|end_message|><|message_model|><|content_text|>",
+                    addSpecialTokens: false),
+                [200_010, 200_001, 200_004])
+
+            let budget = try ThinkingBudgetConfiguration(
+                maximumTokenCount: 256,
+                minimumAnswerTokenCount: 256)
+            return try GenerationComponents().applyingThinkingBudget(
+                budget,
+                reasoning: Inkling2.reasoningProtocol,
+                tokenizer: context.tokenizer)
+        }
+
+        let session = ChatSession(
+            container,
+            generateParameters: GenerateParameters(
+                maxTokens: 768,
+                maxKVSize: 8_192,
+                temperature: 0.0,
+                prefill: PrefillParameters(stepSize: 512)),
+            components: budgetedComponents,
+            additionalContext: Inkling2.additionalContext(effort: .medium))
+
+        let prompt = "In the United Kingdom the currency is made up of pound (£) and pence (p). There are eight coins in general circulation: 1p, 2p, 5p, 10p, 20p, 50p, £1 (100p), and £2 (200p). How many different ways can £2 be made using any number of coins?"
+
+        var reasoning = ""
+        var answer = ""
+        var sanitizer = InklingFrameSanitizer()
+        for try await event in session.streamDetails(to: prompt) {
+            switch event {
+            case .reasoning(let text):
+                reasoning += text
+            case .chunk(let text):
+                answer += sanitizer.consume(text)
+            case .info, .toolCall, .rejectedToolCall, .steering:
+                break
+            }
+        }
+        answer += sanitizer.finish()
+
+        XCTAssertFalse(reasoning.isEmpty)
+        XCTAssertFalse(answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertFalse(answer.contains("<|content_"))
+
+        let preview = String(answer.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+            .replacingOccurrences(of: "\n", with: " ")
+        print("INKLING2_BUDGET_LIVE reasoningChars=\(reasoning.count) answerChars=\(answer.count) answerPreview=\(preview)")
+        fflush(stdout)
+    }
+
     // MARK: - Cycle 1 Opt-In Check (a) Routing & I/O Benchmark
 
     func testCheckARoutingBenchmark() async throws {
@@ -1980,18 +2068,27 @@ final class Inkling2StreamingTests: XCTestCase {
     }
 
     @MainActor
-    func testDualModeCatalogStoreAndRuntime() {
+    func testDualModeCatalogStoreAndRuntime() throws {
         let defaults = UserDefaults.standard
         let savedEnabled = defaults.object(forKey: Keys.enabledMLXStreamedModelIDs)
+        let savedDisabled = defaults.object(forKey: Keys.disabledMLXSourceModelIDs)
+        let savedSelected = defaults.object(forKey: Keys.selectedModelID)
         let savedCtx = defaults.object(forKey: Keys.streamedModelContextTokens)
         let savedSlots = defaults.object(forKey: Keys.streamedModelExpertCacheSlots)
+        let savedMLXStreamedSlots = defaults.object(forKey: Keys.mlxStreamedExpertCacheSlots)
         defer {
             if let savedEnabled { defaults.set(savedEnabled, forKey: Keys.enabledMLXStreamedModelIDs) }
             else { defaults.removeObject(forKey: Keys.enabledMLXStreamedModelIDs) }
+            if let savedDisabled { defaults.set(savedDisabled, forKey: Keys.disabledMLXSourceModelIDs) }
+            else { defaults.removeObject(forKey: Keys.disabledMLXSourceModelIDs) }
+            if let savedSelected { defaults.set(savedSelected, forKey: Keys.selectedModelID) }
+            else { defaults.removeObject(forKey: Keys.selectedModelID) }
             if let savedCtx { defaults.set(savedCtx, forKey: Keys.streamedModelContextTokens) }
             else { defaults.removeObject(forKey: Keys.streamedModelContextTokens) }
             if let savedSlots { defaults.set(savedSlots, forKey: Keys.streamedModelExpertCacheSlots) }
             else { defaults.removeObject(forKey: Keys.streamedModelExpertCacheSlots) }
+            if let savedMLXStreamedSlots { defaults.set(savedMLXStreamedSlots, forKey: Keys.mlxStreamedExpertCacheSlots) }
+            else { defaults.removeObject(forKey: Keys.mlxStreamedExpertCacheSlots) }
         }
 
         // StreamedMoEInstall remains untouched (6 .gturbo variants).
@@ -1999,58 +2096,154 @@ final class Inkling2StreamingTests: XCTestCase {
 
         let sourceID = MLXStreamedInstall.inkling2Mini4Bit.sourceModelID
         let ssdID = MLXStreamedInstall.inkling2Mini4Bit.modelID
+        let nvfp4ID = "thinkingmachines/Inkling-2-Mini"
         XCTAssertEqual(sourceID, "mlx-community/Inkling-2-Mini-4bit")
         XCTAssertEqual(ssdID, "mlx-streamed/inkling-2-mini-4bit")
+        XCTAssertTrue(MLXStreamedInstall.supportsSSDStreaming(sourceModelID: sourceID))
 
-        let sourceModel = ModelCatalog.model(for: sourceID)
-        let ssdModel = ModelCatalog.model(for: ssdID)
-        XCTAssertNotNil(sourceModel)
-        XCTAssertNotNil(ssdModel)
-        XCTAssertEqual(sourceModel?.backend, .mlx)
-        XCTAssertEqual(ssdModel?.backend, .mlxStreamed)
-        XCTAssertEqual(ssdModel?.supportsVision, true)
-        XCTAssertEqual(ssdModel?.supportsThinking, true)
-        XCTAssertEqual(ssdModel?.supportsThinkingToggle, false)
-        XCTAssertEqual(sourceModel?.supportsThinkingToggle, false)
-        XCTAssertEqual(ssdModel?.pickerDisplayName, "SSD · Inkling 2 Mini 4-bit")
-        XCTAssertEqual(sourceModel?.pickerDisplayName, "MLX · Inkling 2 Mini 4-bit")
-        XCTAssertEqual(sourceModel?.runtimeContextTokens, 1_048_576)
-        XCTAssertTrue(StreamedMoERuntimeSettings.allowedContextTokens.contains(ssdModel?.runtimeContextTokens ?? 0))
-        XCTAssertEqual(ssdModel?.hugginFaceURL.absoluteString, "https://huggingface.co/mlx-community/Inkling-2-Mini-4bit")
+        let sourceModel = try XCTUnwrap(ModelCatalog.model(for: sourceID))
+        XCTAssertEqual(sourceModel.backend, .mlx)
+        XCTAssertEqual(sourceModel.pickerDisplayName, "MLX · Inkling 2 Mini 4-bit")
+        XCTAssertTrue(sourceModel.supportsVision)
+        XCTAssertTrue(sourceModel.supportsThinking)
+        XCTAssertFalse(sourceModel.supportsThinkingToggle)
+        XCTAssertTrue(sourceModel.supportsThinkingEffort)
+        XCTAssertEqual(ModelCatalog.familyID(for: sourceModel), "inkling2")
+
+        let ssdModel = try XCTUnwrap(ModelCatalog.model(for: ssdID))
+        XCTAssertEqual(ssdModel.backend, .mlxStreamed)
+        XCTAssertEqual(ssdModel.pickerDisplayName, "SSD · Inkling 2 Mini 4-bit")
+        XCTAssertTrue(ssdModel.supportsVision)
+        XCTAssertTrue(ssdModel.supportsThinking)
+        XCTAssertFalse(ssdModel.supportsThinkingToggle)
+        XCTAssertTrue(ssdModel.supportsThinkingEffort)
+        XCTAssertEqual(ssdModel.hugginFaceURL.absoluteString, "https://huggingface.co/mlx-community/Inkling-2-Mini-4bit")
+        XCTAssertEqual(ModelCatalog.familyID(for: ssdModel), "inkling2")
+        XCTAssertTrue(StreamedMoERuntimeSettings.allowedContextTokens.contains(ssdModel.runtimeContextTokens))
         XCTAssertEqual(ModelDownloadMode.availableModes(for: sourceID), [.mlx, .ssdStreamed])
         XCTAssertTrue(ModelRow.showsAddStreamedVersionButton(
             sourceModelID: sourceID, isStreamedAvailable: false, isStreamedDownloading: false))
+        XCTAssertEqual(ChatController.migratedSelectionID(sourceID, isUsable: { $0 == ssdID }), ssdID)
+        XCTAssertEqual(ChatController.migratedSelectionID(sourceID, isUsable: { $0 == sourceID }), sourceID)
+        XCTAssertEqual(ChatController.migratedSelectionID(nvfp4ID, isUsable: { $0 == ssdID }), nvfp4ID)
 
-        // RAM estimate matches actual expert bytes across 8..32 slots.
-        for slots in StreamedMoERuntimeSettings.allowedExpertCacheSlots {
+        // RAM estimate and tier recommendations across 8..128 slots.
+        XCTAssertEqual(MLXStreamedInstall.allowedExpertCacheSlots, [8, 16, 32, 64, 128])
+        let gib: UInt64 = 1_073_741_824
+        XCTAssertEqual(MLXStreamedInstall.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib), 8)
+        XCTAssertEqual(MLXStreamedInstall.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib), 16)
+        XCTAssertEqual(MLXStreamedInstall.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib), 32)
+        XCTAssertEqual(MLXStreamedInstall.recommendedExpertCacheSlots(physicalMemoryBytes: 36 * gib), 64)
+        XCTAssertEqual(MLXStreamedInstall.recommendedExpertCacheSlots(physicalMemoryBytes: 64 * gib), 128)
+
+        defaults.removeObject(forKey: Keys.mlxStreamedExpertCacheSlots)
+        XCTAssertEqual(
+            MLXStreamedInstall.currentExpertCacheSlots(defaults: defaults, physicalMemoryBytes: 64 * gib),
+            128)
+        defaults.set(64, forKey: Keys.mlxStreamedExpertCacheSlots)
+        XCTAssertEqual(
+            MLXStreamedInstall.currentExpertCacheSlots(defaults: defaults, physicalMemoryBytes: 64 * gib),
+            64)
+        defaults.set(24, forKey: Keys.mlxStreamedExpertCacheSlots)
+        XCTAssertEqual(
+            MLXStreamedInstall.currentExpertCacheSlots(defaults: defaults, physicalMemoryBytes: 36 * gib),
+            64)
+
+        for slots in MLXStreamedInstall.allowedExpertCacheSlots {
             let bytes = MLXStreamedInstall.inkling2Mini4Bit.expertCacheBytes(forSlots: slots)
             XCTAssertGreaterThan(bytes, 500_000_000)
         }
+        let expectedFull128Bytes: UInt64 = 128 * (20 * 4_478_976 + 4 * 8_211_456)
+        XCTAssertEqual(
+            MLXStreamedInstall.inkling2Mini4Bit.expertCacheBytes(forSlots: 128),
+            expectedFull128Bytes)
 
+        let miniCfg = try JSONDecoder.json5().decode(
+            Inkling2Configuration.self, from: Data(Inkling2ConfigurationTests.miniRawJSON.utf8))
+        XCTAssertEqual(
+            Inkling2StreamingConfig.slotsPerLayer(
+                textConfig: miniCfg.textConfiguration,
+                budgetSlots: 128,
+                loopWeighted: true),
+            Array(repeating: 128, count: 24))
+
+        // Start from clean dual-mode defaults.
+        defaults.removeObject(forKey: Keys.enabledMLXStreamedModelIDs)
+        defaults.removeObject(forKey: Keys.disabledMLXSourceModelIDs)
         let store = ModelStore()
-        store.enableMLXStreamedModel(ssdID)
-        XCTAssertTrue(store.isMLXStreamedEnabled(ssdID))
-        // Re-reading persisted UserDefaults works across store restart.
-        let reloadedStore = ModelStore()
-        XCTAssertTrue(reloadedStore.isMLXStreamedEnabled(ssdID))
-        // Deleting SSD entry disables it without deleting anything on disk.
-        XCTAssertNil(reloadedStore.delete(ssdID))
-        XCTAssertFalse(reloadedStore.isMLXStreamedEnabled(ssdID))
+        XCTAssertTrue(store.containsModelCaseInsensitive(sourceID))
 
-        // EngineRuntime settings reload applies to both .streamedMoE and .mlxStreamed, never .mlx.
+        // Enabling both Standard MLX and SSD-Streamed makes neither delete trash shared weights.
+        store.enableMLXSourceModel(sourceID)
+        store.enableMLXStreamedModel(ssdID)
+        XCTAssertFalse(store.isMLXSourceDisabled(sourceID))
+        XCTAssertTrue(store.isMLXStreamedEnabled(ssdID))
+        XCTAssertFalse(store.willTrashFilesOnDelete(sourceID))
+        XCTAssertFalse(store.willTrashFilesOnDelete(ssdID))
+
+        // Deleting Standard MLX while both are active must NOT unload a loaded SSD-streamed engine.
         let runtime = EngineRuntime(modelStore: store)
         let fakeSSD = DummyLoadedEngine(id: ssdID)
         runtime.installSlot(fakeSSD)
         try? runtime.loadDidSucceed(fakeSSD, id: ssdID)
+        runtime.modelDeleted(sourceID)
+        XCTAssertTrue(fakeSSD.isLoaded)
+        XCTAssertEqual(runtime.loadedModelID, ssdID)
+
+        // Safe non-trashing delete of Standard MLX disables only MLX mode and keeps SSD active.
+        XCTAssertFalse(store.willTrashFilesOnDelete(sourceID))
+        XCTAssertNil(store.delete(sourceID))
+        XCTAssertTrue(store.isMLXSourceDisabled(sourceID))
+        XCTAssertFalse(store.isAvailable(sourceID))
+        XCTAssertFalse(store.isUsableLocalSelection(sourceID))
+        XCTAssertTrue(store.isMLXStreamedEnabled(ssdID))
+
+        // Reloading ModelStore preserves disabled MLX source and enabled SSD mode.
+        let reloaded = ModelStore()
+        XCTAssertTrue(reloaded.isMLXSourceDisabled(sourceID))
+        XCTAssertTrue(reloaded.isMLXStreamedEnabled(ssdID))
+        XCTAssertFalse(reloaded.isAvailable(sourceID))
+
+        // When SSD is sole active owner, deleting SSD would trash shared weights (never invoke delete here).
+        XCTAssertTrue(reloaded.willTrashFilesOnDelete(ssdID))
+        let plainDir = try XCTUnwrap(ModelStore.plainDirectory(for: sourceID))
+        let partialDir = plainDir.deletingLastPathComponent()
+            .appendingPathComponent(plainDir.lastPathComponent + ".partial", isDirectory: true)
+        let hubDir = try XCTUnwrap(ModelStore.hubRepoDirectory(for: sourceID))
+        let artifacts = ModelStore.managedArtifactsToTrash(for: ssdID)
+        XCTAssertTrue(artifacts.contains(plainDir))
+        XCTAssertTrue(artifacts.contains(partialDir))
+        XCTAssertTrue(artifacts.contains(hubDir))
+
+        // Re-enabling Standard MLX makes SSD delete non-trashing; deleting SSD leaves Standard MLX as sole owner.
+        reloaded.enableMLXSourceModel(sourceID)
+        XCTAssertFalse(reloaded.isMLXSourceDisabled(sourceID))
+        XCTAssertFalse(reloaded.willTrashFilesOnDelete(ssdID))
+        XCTAssertNil(reloaded.delete(ssdID))
+        XCTAssertFalse(reloaded.isMLXStreamedEnabled(ssdID))
+        XCTAssertFalse(reloaded.isAvailable(ssdID))
+        XCTAssertTrue(reloaded.willTrashFilesOnDelete(sourceID))
+
+        // One-time migration: missing disabledMLXSourceModelIDs with SSD enabled & selected disables MLX source and persists.
+        defaults.removeObject(forKey: Keys.disabledMLXSourceModelIDs)
+        defaults.set([ssdID], forKey: Keys.enabledMLXStreamedModelIDs)
+        defaults.set(ssdID, forKey: Keys.selectedModelID)
+        let migratedStore = ModelStore()
+        XCTAssertTrue(migratedStore.isMLXSourceDisabled(sourceID))
+        XCTAssertTrue(migratedStore.isMLXStreamedEnabled(ssdID))
+        XCTAssertEqual(defaults.array(forKey: Keys.disabledMLXSourceModelIDs) as? [String], [sourceID])
+
+        // EngineRuntime settings reload applies to .mlxStreamed and leaves .mlx loaded.
         runtime.streamedModelSettingsDidChange()
         XCTAssertFalse(fakeSSD.isLoaded)
         XCTAssertNil(runtime.loadedModelID)
 
-        let fakeMLX = DummyLoadedEngine(id: sourceID)
-        runtime.installSlot(fakeMLX)
-        try? runtime.loadDidSucceed(fakeMLX, id: sourceID)
+        let fakeSource = DummyLoadedEngine(id: sourceID)
+        runtime.installSlot(fakeSource)
+        try? runtime.loadDidSucceed(fakeSource, id: sourceID)
         runtime.streamedModelSettingsDidChange()
-        XCTAssertTrue(fakeMLX.isLoaded)
+        XCTAssertTrue(fakeSource.isLoaded)
+        XCTAssertEqual(runtime.loadedModelID, sourceID)
         runtime.unloadCurrent()
     }
 
@@ -2352,6 +2545,325 @@ final class Inkling2StreamingTests: XCTestCase {
         XCTAssertLessThan(prefillMaxLogitDiff, 2.0, "Post-prefill max logit diff too high: \(prefillMaxLogitDiff)")
         XCTAssertEqual(streamedResult.tokens.first, residentIDs.first, "First greedy token diverged from resident")
         XCTAssertGreaterThanOrEqual(prefixMatch, 16, "Greedy prefix diverged early: \(prefixMatch)/\(residentIDs.count)")
+    }
+
+    func testFullIdentityCacheZeroSyncMatchesResident() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inkling2-identity-full-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let (config, resident) = try Self.buildSyntheticLoopedCheckpoint(in: tempDir)
+        let text = config.textConfiguration
+
+        let streamingCfg = Inkling2StreamingConfig(
+            modelDirectory: tempDir,
+            expertCacheSlots: text.experts,
+            evictionPolicy: .sharedSLRU,
+            prefillChunkSize: 4,
+            maxConcurrentReads: 2,
+            loopWeightedSlots: true)
+        let streamed = try Inkling2(config, streaming: streamingCfg)
+        defer { streamed.releaseStreamingResources() }
+
+        try loadWeights(modelDirectory: tempDir, model: streamed)
+        eval(streamed)
+
+        let streamer = try XCTUnwrap(streamed.debugExpertStreamer)
+        XCTAssertEqual(streamer.layers.count, text.hiddenLayers)
+        for layerCache in streamer.layers {
+            XCTAssertEqual(layerCache.slotCapacity, text.experts)
+            XCTAssertTrue(layerCache.isAllExpertsResident, "Layer \(layerCache.layer) should be eagerly resident at init")
+        }
+
+        let syncedCfg = Inkling2StreamingConfig(
+            modelDirectory: tempDir,
+            expertCacheSlots: max(text.expertsPerToken, text.experts / 2),
+            evictionPolicy: .sharedSLRU,
+            prefillChunkSize: 4,
+            maxConcurrentReads: 2,
+            loopWeightedSlots: false)
+        let syncedStreamed = try Inkling2(config, streaming: syncedCfg)
+        defer { syncedStreamed.releaseStreamingResources() }
+        try loadWeights(modelDirectory: tempDir, model: syncedStreamed)
+        eval(syncedStreamed)
+
+        let statsBefore = streamer.stats
+        let resCache = try resident.newCache(parameters: nil)
+        let strCache = try streamed.newCache(parameters: nil)
+        let syncedCache = try syncedStreamed.newCache(parameters: nil)
+        let decodeTokens: [Int32] = [5, 13, 21, 29, 37, 41]
+        for (step, tok) in decodeTokens.enumerated() {
+            let xTok = MLXArray([tok]).reshaped(1, 1)
+            let resStep = resident(xTok, cache: resCache)
+            let strStep = streamed(xTok, cache: strCache)
+            let syncedStep = syncedStreamed(xTok, cache: syncedCache)
+            eval(resStep, strStep, syncedStep)
+            XCTAssertNil(streamed.consumeStreamingError())
+            XCTAssertNil(syncedStreamed.consumeStreamingError())
+
+            let diffVsSynced = abs(syncedStep.asType(.float32) - strStep.asType(.float32)).max().item(Float.self)
+            XCTAssertEqual(diffVsSynced, 0, "Zero-sync identity decode step \(step) differed from synced streamed path: \(diffVsSynced)")
+            let diffVsResident = abs(resStep.asType(.float32) - strStep.asType(.float32)).max().item(Float.self)
+            XCTAssertEqual(diffVsResident, 0, "Zero-sync identity decode step \(step) differed from resident path: \(diffVsResident)")
+        }
+
+        let statsAfter = streamer.stats
+        XCTAssertEqual(statsAfter.cacheMisses, statsBefore.cacheMisses, "Zero-sync identity decode had unexpected cache misses")
+        XCTAssertEqual(statsAfter.bytesRead, statsBefore.bytesRead, "Zero-sync identity decode performed unexpected SSD I/O")
+        XCTAssertGreaterThan(statsAfter.cacheHits, statsBefore.cacheHits)
+    }
+
+    func testPartialCacheDeferredPriorReaderParity() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inkling2-partial-deferred-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let (config, resident) = try Self.buildSyntheticLoopedCheckpoint(in: tempDir)
+        let text = config.textConfiguration
+        let partialSlots = max(text.expertsPerToken, text.experts / 2)
+        XCTAssertLessThan(partialSlots, text.experts)
+
+        let partialCfg = Inkling2StreamingConfig(
+            modelDirectory: tempDir,
+            expertCacheSlots: partialSlots,
+            evictionPolicy: .sharedSLRU,
+            prefillChunkSize: 4,
+            maxConcurrentReads: 2,
+            loopWeightedSlots: true)
+        let partial = try Inkling2(config, streaming: partialCfg)
+        defer { partial.releaseStreamingResources() }
+
+        try loadWeights(modelDirectory: tempDir, model: partial)
+        eval(partial)
+
+        let streamer = try XCTUnwrap(partial.debugExpertStreamer)
+        for layerCache in streamer.layers {
+            XCTAssertFalse(layerCache.isAllExpertsResident)
+            XCTAssertLessThan(layerCache.slotCapacity, text.experts)
+        }
+
+        // First drive a direct layer-level hit-only visit followed immediately by a miss/eviction
+        // overwrite on the same layer to exercise both branches of the deferred priorReader barrier.
+        let probeLayer = streamer.layers[0]
+        let dummyX = MLXArray.zeros([1, text.hiddenSize], dtype: .bfloat16)
+        let dummyW = MLXArray([Float](repeating: 1.0 / Float(text.expertsPerToken), count: text.expertsPerToken))
+            .reshaped(1, text.expertsPerToken)
+        let dummyRes = MLXArray.zeros([1, text.hiddenSize], dtype: .float32)
+        let dummyState = MLXArray.zeros([1, max(1, text.convolutionKernelSize - 1), text.hiddenSize], dtype: .bfloat16)
+        let dummyConv = MLXArray.ones([text.hiddenSize, text.convolutionKernelSize, 1], dtype: .bfloat16)
+        let firstSet = MLXArray((0 ..< text.expertsPerToken).map(UInt32.init)).reshaped(1, text.expertsPerToken)
+        let secondSet = MLXArray((text.expertsPerToken ..< min(text.experts, 2 * text.expertsPerToken)).map(UInt32.init))
+            .reshaped(1, text.expertsPerToken)
+
+        // Load firstSet (misses), repeat firstSet (100% cache hit -> skips priorReader sync), then secondSet (evicts/overwrites).
+        let (out1, _) = try probeLayer.decode(dummyX, indices: firstSet, weights: dummyW, residual: dummyRes, state: dummyState, convolutionWeight: dummyConv, pass: 0)
+        let statsAfterLoad = streamer.stats
+        let (out2, _) = try probeLayer.decode(dummyX, indices: firstSet, weights: dummyW, residual: dummyRes, state: dummyState, convolutionWeight: dummyConv, pass: 0)
+        let statsAfterHit = streamer.stats
+        let (out3, _) = try probeLayer.decode(dummyX, indices: secondSet, weights: dummyW, residual: dummyRes, state: dummyState, convolutionWeight: dummyConv, pass: 0)
+        eval(out1, out2, out3)
+        let statsAfterEvict = streamer.stats
+        XCTAssertEqual(statsAfterHit.cacheMisses, statsAfterLoad.cacheMisses, "Repeated experts should take 100% hit path")
+        XCTAssertGreaterThan(statsAfterHit.cacheHits, statsAfterLoad.cacheHits)
+        XCTAssertGreaterThan(statsAfterEvict.cacheMisses, statsAfterHit.cacheMisses, "Disjoint experts must evict and overwrite slots")
+
+        // End-to-end multi-step decode parity against resident across both hits and evicting misses.
+        let decodeStatsBefore = streamer.stats
+        let resCache = try resident.newCache(parameters: nil)
+        let partCache = try partial.newCache(parameters: nil)
+        let tokens: [Int32] = [3, 3, 17, 17, 29, 41, 7, 3, 22, 35]
+        for (step, tok) in tokens.enumerated() {
+            let xTok = MLXArray([tok]).reshaped(1, 1)
+            let resOut = resident(xTok, cache: resCache)
+            let partOut = partial(xTok, cache: partCache)
+            eval(resOut, partOut)
+            XCTAssertNil(partial.consumeStreamingError())
+
+            let maxDiff = abs(resOut.asType(.float32) - partOut.asType(.float32)).max().item(Float.self)
+            XCTAssertEqual(maxDiff, 0, "Partial-cache deferred priorReader step \(step) diverged: \(maxDiff)")
+        }
+        let decodeStatsAfter = streamer.stats
+        XCTAssertGreaterThan(decodeStatsAfter.cacheHits, decodeStatsBefore.cacheHits)
+        XCTAssertGreaterThan(decodeStatsAfter.cacheMisses, decodeStatsBefore.cacheMisses)
+    }
+
+    func testRealInkling2HighEffortCoinSum() async throws {
+        guard let probeDir = Self.envValue("INKLING2_HIGH_PROBE_DIR"), !probeDir.isEmpty else {
+            return
+        }
+        let modelURL = URL(fileURLWithPath: probeDir, isDirectory: true)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: modelURL.appendingPathComponent("config.json").path),
+            "Missing config.json at \(modelURL.path)")
+
+        await Inkling2.register()
+        let previousCacheLimit = Memory.cacheLimit
+        defer {
+            Memory.cacheLimit = previousCacheLimit
+            Memory.clearCache()
+        }
+
+        let configuration = ModelConfiguration(
+            directory: modelURL,
+            extraEOSTokens: ["<|content_model_end_sampling|>"])
+        let prompt = "In the United Kingdom the currency is made up of pound (£) and pence (p). There are eight coins in general circulation: 1p, 2p, 5p, 10p, 20p, 50p, £1 (100p), and £2 (200p). How many different ways can £2 be made using any number of coins?"
+
+        // 1. High effort full coin-sum solve at expertCacheSlots = 128 (eager zero-sync GPU path).
+        do {
+            MLXRandom.seed(42)
+            Memory.cacheLimit = MLXEngine.effectiveBufferCacheLimit(streaming: true)
+            let loadStart = DispatchTime.now().uptimeNanoseconds
+            let cfg128 = Inkling2StreamingConfig(
+                modelDirectory: modelURL,
+                expertCacheSlots: 128)
+            let container128 = try await Inkling2.withStreamingLoad(cfg128) {
+                try await VLMModelFactory.shared.loadContainer(
+                    from: HubDownloader(ModelStore.hubClient),
+                    using: HuggingFaceTokenizerLoader(),
+                    configuration: configuration)
+            }
+            let loadSec = Double(DispatchTime.now().uptimeNanoseconds &- loadStart) / 1e9
+            print("INKLING2_HIGH_PROBE_128_LOADED loadSec=\(String(format: "%.2f", loadSec))")
+            fflush(stdout)
+
+            let genParams = MLXEngine.buildGenerateParameters(
+                temperature: Keys.Defaults.personalizationTemperature,
+                streamingSettings: StreamedMoERuntimeSettings(contextTokens: 4_096, expertCacheSlots: 16),
+                kvCache: nil,
+                isInkling2: true,
+                thinkingEffort: .high)
+            let components = await container128.perform { context in
+                MLXEngine.thinkingBudgetComponents(
+                    isInkling2: true,
+                    reasoningConfig: Inkling2.reasoningProtocol,
+                    tokenizer: context.tokenizer,
+                    effort: .high)
+            }
+            let session = ChatSession(
+                container128,
+                generateParameters: genParams,
+                components: components,
+                additionalContext: Inkling2.additionalContext(effort: .high))
+
+            var reasoning = ""
+            var answer = ""
+            var sanitizer = InklingFrameSanitizer()
+            var tokPerSec = 0.0
+            var chunkEvents = 0
+            let genStart = DispatchTime.now().uptimeNanoseconds
+            for try await event in session.streamDetails(to: prompt) {
+                switch event {
+                case .reasoning(let text):
+                    reasoning += text
+                    chunkEvents += 1
+                    if chunkEvents % 500 == 0 {
+                        let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- genStart) / 1e9
+                        print("INKLING2_HIGH_PROBE_128_PROGRESS events=\(chunkEvents) reasoningChars=\(reasoning.count) elapsedSec=\(String(format: "%.1f", elapsed))")
+                        fflush(stdout)
+                    }
+                case .chunk(let text):
+                    answer += sanitizer.consume(text)
+                case .info(let info):
+                    tokPerSec = info.tokensPerSecond
+                case .toolCall, .rejectedToolCall, .steering:
+                    break
+                }
+            }
+            answer += sanitizer.finish()
+
+            let (stats128, residentLayers128, totalLayers128, streamErr128) = await container128.perform { ctx -> (Inkling2StreamingStats?, Int, Int, Error?) in
+                guard let inkling = ctx.model as? Inkling2 else { return (nil, 0, 0, nil) }
+                let layers = inkling.debugExpertStreamer?.layers ?? []
+                let residentCount = layers.filter(\.isAllExpertsResident).count
+                return (inkling.streamingStats, residentCount, layers.count, inkling.consumeStreamingError())
+            }
+            XCTAssertNil(streamErr128)
+
+            let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let singleLineAnswer = trimmedAnswer.replacingOccurrences(of: "\n", with: " ")
+            let hitPct128 = (stats128?.hitRate ?? 0) * 100.0
+            print(
+                "INKLING2_HIGH_PROBE_128 tokPerSec=\(String(format: "%.2f", tokPerSec)) " +
+                "reasoningChars=\(reasoning.count) hitRate=\(String(format: "%.1f", hitPct128))% " +
+                "residentLayers=\(residentLayers128)/\(totalLayers128) answer=\(singleLineAnswer)")
+            fflush(stdout)
+
+            XCTAssertFalse(trimmedAnswer.isEmpty, "Expected non-empty answer at High effort")
+            XCTAssertTrue(
+                trimmedAnswer.contains("73682") || trimmedAnswer.contains("73,682"),
+                "Expected £2 coin-sum answer (73682 / 73,682), got: \(trimmedAnswer)")
+
+            await container128.perform { ctx in (ctx.model as? Inkling2)?.releaseStreamingResources() }
+        }
+        Memory.clearCache()
+
+        // 2. Quick 32-token decode measurement on the same prompt at expertCacheSlots = 64.
+        do {
+            Memory.cacheLimit = MLXEngine.effectiveBufferCacheLimit(streaming: true)
+            let cfg64 = Inkling2StreamingConfig(
+                modelDirectory: modelURL,
+                expertCacheSlots: 64)
+            let container64 = try await Inkling2.withStreamingLoad(cfg64) {
+                try await VLMModelFactory.shared.loadContainer(
+                    from: HubDownloader(ModelStore.hubClient),
+                    using: HuggingFaceTokenizerLoader(),
+                    configuration: configuration)
+            }
+
+            let metrics64 = try await container64.perform { context -> (tokPerSec: Double, hitRate: Double, decodeIoMsPerTok: Double) in
+                guard let inkling = context.model as? Inkling2 else {
+                    throw BenchmarkError.unexpectedModelType
+                }
+                let promptIDs = (try? context.tokenizer.applyChatTemplate(
+                    messages: [["role": "user", "content": prompt]],
+                    tools: nil,
+                    additionalContext: Inkling2.additionalContext(effort: .high)))
+                    ?? context.tokenizer.encode(text: prompt, addSpecialTokens: true)
+                let promptArray = MLXArray(promptIDs.map(Int32.init)).reshaped(1, promptIDs.count)
+
+                let cache = try inkling.newCache(parameters: GenerateParameters(maxKVSize: 4_096))
+                var iter = try TokenIterator(
+                    input: LMInput(tokens: promptArray),
+                    model: context.model,
+                    cache: cache,
+                    processor: nil,
+                    sampler: ArgMaxSampler(),
+                    prefill: PrefillParameters(stepSize: cfg64.prefillChunkSize),
+                    maxTokens: 32)
+                let statsAfterPrefill = try XCTUnwrap(inkling.streamingStats)
+                var count = 0
+                var t0: UInt64 = 0
+                var tLast: UInt64 = 0
+                while iter.next() != nil {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if t0 == 0 { t0 = now }
+                    tLast = now
+                    count += 1
+                }
+                Stream.gpu.synchronize()
+                if let err = inkling.consumeStreamingError() {
+                    throw err
+                }
+                let statsAfterDecode = try XCTUnwrap(inkling.streamingStats)
+                let decodeMs = Double(tLast &- t0) / 1_000_000.0
+                let tps = (count > 1 && decodeMs > 0) ? Double(count - 1) / (decodeMs / 1000.0) : 0
+                let decodeIoMs = Double(statsAfterDecode.ioNanoseconds &- statsAfterPrefill.ioNanoseconds) / 1_000_000.0
+                let decodeIoMsPerTok = count > 0 ? decodeIoMs / Double(count) : 0
+                let decodeReqs = statsAfterDecode.totalRequests - statsAfterPrefill.totalRequests
+                let decodeHits = statsAfterDecode.cacheHits - statsAfterPrefill.cacheHits
+                let hitRate = decodeReqs > 0 ? Double(decodeHits) / Double(decodeReqs) : 0
+                return (tps, hitRate, decodeIoMsPerTok)
+            }
+
+            print(
+                "INKLING2_HIGH_PROBE_64 tokPerSec=\(String(format: "%.2f", metrics64.tokPerSec)) " +
+                "hitRate=\(String(format: "%.1f", metrics64.hitRate * 100.0))% " +
+                "decodeIoMsPerTok=\(String(format: "%.2f", metrics64.decodeIoMsPerTok))")
+            fflush(stdout)
+
+            await container64.perform { ctx in (ctx.model as? Inkling2)?.releaseStreamingResources() }
+        }
+        Memory.clearCache()
     }
 
     // MARK: - Helpers for Synthetic Safetensors & Runtime Tests

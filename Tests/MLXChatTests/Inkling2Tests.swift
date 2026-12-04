@@ -61,7 +61,35 @@ private final class InklingTestTokenizer: Tokenizer, @unchecked Sendable {
         return id
     }
 
-    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [id(text)] }
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        guard !text.isEmpty else { return [] }
+        if let direct = textToID[text] { return [direct] }
+
+        let sortedControls = Self.controls.keys.sorted { $0.count > $1.count }
+        var result: [Int] = []
+        var plain = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let remaining = text[index...]
+            if let control = sortedControls.first(where: { remaining.hasPrefix($0) }),
+               let controlID = Self.controls[control]
+            {
+                if !plain.isEmpty {
+                    result.append(id(plain))
+                    plain = ""
+                }
+                result.append(controlID)
+                index = text.index(index, offsetBy: control.count)
+            } else {
+                plain.append(text[index])
+                index = text.index(after: index)
+            }
+        }
+        if !plain.isEmpty {
+            result.append(id(plain))
+        }
+        return result
+    }
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
         tokenIds.compactMap { idToText[$0] }.joined()
     }
@@ -317,19 +345,38 @@ struct Inkling2ConfigurationTests {
         #expect(mapped["vision_tower.merger.linear_2.weight"] != nil)
     }
 
-    @Test("reasoning_effort carries high or none and frame sanitizer strips control markers")
+    @Test("reasoning_effort carries low/medium/high or none, protocol declares answer transition, and frame sanitizer strips control markers")
     func reasoningEffortAndFrameSanitizer() {
         let on = Inkling2.additionalContext(thinkingEnabled: true)
         let off = Inkling2.additionalContext(thinkingEnabled: false)
         #expect(on["reasoning_effort"] as? String == "high")
         #expect(off["reasoning_effort"] as? String == "none")
+        #expect(Keys.Defaults.thinkingEffort == "high")
+        #expect(ThinkingEffort.low.hint == "Fast")
+        #expect(ThinkingEffort.medium.hint == "Balanced")
+        #expect(ThinkingEffort.high.hint == "Deep · best accuracy")
 
-        let engineOn = MLXEngine.additionalContext(
-            isInkling2: true, thinking: .inklingFrames, thinkingEnabled: true)
-        let engineOff = MLXEngine.additionalContext(
-            isInkling2: true, thinking: .inklingFrames, thinkingEnabled: false)
-        #expect(engineOn?["reasoning_effort"] as? String == "high")
-        #expect(engineOff?["reasoning_effort"] as? String == "high")
+        for effort in ThinkingEffort.allCases {
+            let ctx = Inkling2.additionalContext(effort: effort)
+            #expect(ctx["reasoning_effort"] as? String == effort.rawValue)
+
+            let engineActive = MLXEngine.additionalContext(
+                isInkling2: true,
+                thinking: .inklingFrames,
+                thinkingEnabled: true,
+                thinkingEffort: effort)
+            let engineAlwaysOn = MLXEngine.additionalContext(
+                isInkling2: true,
+                thinking: .inklingFrames,
+                thinkingEnabled: false,
+                thinkingEffort: effort)
+            #expect(engineActive?["reasoning_effort"] as? String == effort.rawValue)
+            #expect(engineAlwaysOn?["reasoning_effort"] as? String == effort.rawValue)
+        }
+
+        #expect(
+            Inkling2.reasoningProtocol.budgetTransition
+                == ReasoningBudgetTransition(afterEndDelimiter: "<|message_model|><|content_text|>"))
 
         // Streamed piece-by-piece across marker boundaries.
         let raw = "<|message_model|><|content_text|>Hello <|not_a_marker|> world!<|end_message|><|content_model_end_sampling|>"
@@ -342,7 +389,135 @@ struct Inkling2ConfigurationTests {
         #expect(out == "Hello <|not_a_marker|> world!")
     }
 
-    @Test("Catalog includes Inkling 2 Mini entries with 1M context, vision, and always-on thinking")
+    @Test("Inkling 2 thinking budget components validate for all efforts and force exact answer-frame transition")
+    func thinkingBudgetComponentsAndForcedTransition() throws {
+        let tokenizer = InklingTestTokenizer()
+        #expect(
+            tokenizer.encode(
+                text: "<|end_message|><|message_model|><|content_text|>",
+                addSpecialTokens: false) == [200_010, 200_001, 200_004])
+
+        #expect(ThinkingEffort.low.maxThinkingTokens == 6_000)
+        #expect(ThinkingEffort.medium.maxThinkingTokens == 10_000)
+        #expect(ThinkingEffort.high.maxThinkingTokens == 14_000)
+
+        for effort in ThinkingEffort.allCases {
+            #expect(effort.minimumAnswerTokens == 2_048)
+            let params = MLXEngine.buildGenerateParameters(
+                temperature: 0.4,
+                streamingSettings: nil,
+                kvCache: nil,
+                isInkling2: true,
+                thinkingEffort: effort)
+            #expect(params.maxTokens == effort.maxGenerationTokens)
+            let components = MLXEngine.thinkingBudgetComponents(
+                isInkling2: true,
+                reasoningConfig: Inkling2.reasoningProtocol,
+                tokenizer: tokenizer,
+                effort: effort)
+            try components.validate(parameters: params)
+            let processor = components.logitProcessor(parameters: params)
+            #expect(processor is ThinkingBudgetProcessor)
+        }
+
+        // High effort gets 16,384 maxTokens and maxKVSize >= 18,432 (16K + 2K prompt headroom) even when streamed context is 4K.
+        let streamedHighParams = MLXEngine.buildGenerateParameters(
+            temperature: 0.4,
+            streamingSettings: StreamedMoERuntimeSettings(contextTokens: 4_096, expertCacheSlots: 16),
+            kvCache: nil,
+            isInkling2: true,
+            thinkingEffort: .high)
+        #expect(streamedHighParams.maxTokens == 16_384)
+        #expect((streamedHighParams.maxKVSize ?? 0) >= 18_432)
+
+        // Models without trimmable KV (like Inkling 2) reuse directly when matching, else start fresh.
+        #expect(MLXEngine.sessionReuseAction(
+            needsRebuild: false,
+            activeConfigMatches: true,
+            warmPrefixConfigMatches: true,
+            sameConversation: true,
+            hasPrior: true,
+            usesStatefulMTP: false,
+            supportsTrimmableKV: false) == .reuseDirect)
+        #expect(MLXEngine.sessionReuseAction(
+            needsRebuild: true,
+            activeConfigMatches: true,
+            warmPrefixConfigMatches: true,
+            sameConversation: true,
+            hasPrior: true,
+            usesStatefulMTP: false,
+            supportsTrimmableKV: false) == .fresh)
+
+        let lowParams = MLXEngine.buildGenerateParameters(
+            temperature: 0.4,
+            streamingSettings: nil,
+            kvCache: nil,
+            isInkling2: true,
+            thinkingEffort: .low)
+
+        // Non-Inkling models do not attach Inkling's thinking budget.
+        let nonInkling = MLXEngine.thinkingBudgetComponents(
+            isInkling2: false,
+            reasoningConfig: Inkling2.reasoningProtocol,
+            tokenizer: tokenizer,
+            effort: .low)
+        #expect(nonInkling.logitProcessor(parameters: lowParams) == nil)
+
+        // Drive the installed ThinkingBudgetProcessor for `.low` (6,000 reasoning tokens)
+        // and verify it forces [200_010, 200_001, 200_004] immediately once budget is exhausted.
+        #expect(ThinkingEffort.low.maxThinkingTokens == 6_000)
+        let lowComponents = MLXEngine.thinkingBudgetComponents(
+            isInkling2: true,
+            reasoningConfig: Inkling2.reasoningProtocol,
+            tokenizer: tokenizer,
+            effort: .low)
+        var processor = try #require(lowComponents.logitProcessor(parameters: lowParams) as? ThinkingBudgetProcessor)
+
+        let promptToken = tokenizer.id("user")
+        let thinkStartToken = 200_008
+        let thinkBodyToken = tokenizer.id("step")
+        let answerToken = tokenizer.id("answer")
+        let vocabSize = 200_064
+
+        func makeLogits(peak token: Int) -> MLXArray {
+            var values = [Float](repeating: -10, count: vocabSize)
+            values[token] = 10
+            let array = MLXArray(values)[.newAxis, 0...]
+            eval(array)
+            return array
+        }
+
+        let startLogits = makeLogits(peak: thinkStartToken)
+        let thinkLogits = makeLogits(peak: thinkBodyToken)
+        let answerLogits = makeLogits(peak: answerToken)
+        let sampler = ArgMaxSampler()
+
+        func step(logits: MLXArray) -> Int {
+            let processed = processor.process(logits: logits)
+            let sampled = sampler.sample(logits: processed)
+            processor.didSample(token: sampled)
+            return sampled.item(Int.self)
+        }
+
+        processor.prompt(MLXArray([Int32(promptToken)]))
+        #expect(step(logits: startLogits) == thinkStartToken)
+
+        for _ in 0 ..< ThinkingEffort.low.maxThinkingTokens {
+            #expect(step(logits: thinkLogits) == thinkBodyToken)
+        }
+
+        let forced = [
+            step(logits: thinkLogits),
+            step(logits: thinkLogits),
+            step(logits: thinkLogits),
+        ]
+        #expect(forced == [200_010, 200_001, 200_004])
+        #expect(!processor.didStandDown)
+        // Once transition completes, normal answer generation resumes untouched.
+        #expect(step(logits: answerLogits) == answerToken)
+    }
+
+    @Test("Catalog includes Inkling 2 Mini entries with 1M context, vision, always-on thinking, and thinking effort")
     func catalogEntries() {
         for id in [
             "mlx-community/Inkling-2-Mini-4bit",
@@ -355,9 +530,13 @@ struct Inkling2ConfigurationTests {
             #expect(model?.supportsVision == true)
             #expect(model?.supportsThinking == true)
             #expect(model?.supportsThinkingToggle == false)
+            #expect(model?.supportsThinkingEffort == true)
             #expect(model?.extraEOSTokens.contains("<|content_model_end_sampling|>") == true)
             #expect(model.map { ModelCatalog.familyID(for: $0) } == "inkling2")
         }
+        let nonInklingThinking = ModelCatalog.models.first(where: { $0.supportsThinking && !$0.supportsThinkingEffort })
+        #expect(nonInklingThinking != nil)
+        #expect(nonInklingThinking?.supportsThinkingEffort == false)
         #expect(ModelCatalog.family(for: "inkling2") != nil)
     }
 }
@@ -803,23 +982,6 @@ struct Inkling2ModelTests {
         #expect(ring.asArray(Int32.self) == [16, 15, 3, 2, 1, 0, 4])
         let prefill = masks.distance(keys: 6, queries: 2, ringIndex: nil, keep: 2, evicted: 3)
         #expect(prefill.asArray(Int32.self) == [7, 6, 2, 1, 0, -1, 8, 7, 3, 2, 1, 0])
-    }
-
-    @Test("Local Inkling2SlidingKVCache tracks ringWriteIndex identically to RotatingKVCache")
-    func slidingCacheRingWriteIndex() {
-        let local = Inkling2SlidingKVCache(maxSize: 6, keep: 2, step: 4)
-        let rotating = RotatingKVCache(maxSize: 6, keep: 2, step: 4)
-        for step in 0 ..< 12 {
-            let k = MLXArray.full([1, 1, 1, 4], values: MLXArray(Float(step)))
-            let v = k
-            let (lk, _) = local.update(keys: k, values: v)
-            let (rk, _) = rotating.update(keys: k, values: v)
-            let localState = inkling2RingState(for: local, keyLength: lk.dim(2))
-            let rotState = inkling2RingState(for: rotating, keyLength: rk.dim(2))
-            #expect(localState.ringIndex == rotState.ringIndex)
-            #expect(localState.keep == rotState.keep)
-            #expect(maxDifference(lk, rk) == 0)
-        }
     }
 
     @Test(

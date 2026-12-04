@@ -378,6 +378,111 @@ import TurboFieldfare
         #expect(streamed.map { ModelCatalog.familyID(for: $0) } == "flint")
     }
 
+    @Test func qwen4CatalogPairsMLXAndSSDStreamedEntries() {
+        let variant = MLXStreamedInstall.qwen4_35B_A3B_4Bit
+        let mlx = ModelCatalog.model(for: variant.sourceModelID)
+        let ssd = ModelCatalog.model(for: variant.modelID)
+
+        #expect(ModelCatalog.family(for: "qwen4") != nil)
+        #expect(mlx?.backend == .mlx)
+        #expect(mlx?.ctxTokens == 1_048_576)
+        #expect(mlx?.supportsVision == true)
+        #expect(mlx?.supportsThinkingToggle == true)
+        #expect(mlx?.thinking?.startsInside == true)
+        #expect(mlx?.extraEOSTokens.isSuperset(of: ["<|im_end|>", "<|endoftext|>"]) == true)
+        #expect(mlx.map { ModelCatalog.familyID(for: $0) } == "qwen4")
+        #expect(mlx?.pickerDisplayName == "MLX · Qwen4 35B A3B")
+        #expect(MLXStreamedInstall.supportsSSDStreaming(sourceModelID: variant.sourceModelID))
+
+        #expect(ssd?.backend == .mlxStreamed)
+        #expect(ssd?.sourceRepoID == variant.sourceModelID)
+        #expect(ssd?.ctxTokens == 1_048_576)
+        #expect(ssd?.supportsVision == true)
+        #expect(ssd?.supportsThinkingToggle == true)
+        #expect(ssd?.thinking?.startsInside == true)
+        #expect(ssd.map { ModelCatalog.familyID(for: $0) } == "qwen4")
+        #expect(ssd?.pickerDisplayName == "SSD · Qwen4 35B A3B")
+
+        // Uniform 40-layer architecture: loop-weighting must not halve any layer's slots.
+        let expected16 = UInt64(16 * 40) * 1_769_472
+        #expect(variant.expertCacheBytes(forSlots: 16, loopWeighted: true) == expected16)
+        #expect(variant.expertCacheBytes(forSlots: 16, loopWeighted: false) == expected16)
+        #expect(ssd?.blurb.contains("4K–32K") == false)
+    }
+
+    @Test func mlxStreamedVariantsExposeContextCapSlotsAndClamping() throws {
+        let qwen4 = MLXStreamedInstall.qwen4_35B_A3B_4Bit
+        let inkling = MLXStreamedInstall.inkling2Mini4Bit
+
+        #expect(qwen4.supportsFixedContextCap == false)
+        #expect(qwen4.allowedExpertCacheSlots == [8, 16, 32, 64, 128, 256])
+        #expect(qwen4.residentCoreBytes == 1_622_000_000)
+        #expect(qwen4.lazyVisionBytes == 893_000_000)
+
+        #expect(inkling.supportsFixedContextCap == true)
+        #expect(inkling.allowedExpertCacheSlots == [8, 16, 32, 64, 128])
+        #expect(inkling.lazyVisionBytes == 0)
+
+        // Variant-aware slot lookup honors 256 for Qwen4 and clamps 256 -> 128 for Inkling 2
+        // without clobbering the stored UserDefaults preference.
+        let suiteName = "MLXChatTests.MLXStreamedSlots.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let gib: UInt64 = 1_073_741_824
+        defaults.set(256, forKey: Keys.mlxStreamedExpertCacheSlots)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: qwen4, defaults: defaults, physicalMemoryBytes: 36 * gib) == 256)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: defaults, physicalMemoryBytes: 36 * gib) == 128)
+        #expect(defaults.object(forKey: Keys.mlxStreamedExpertCacheSlots) as? Int == 256)
+
+        // Unrecognized values fall back to the RAM-based recommendation.
+        defaults.set(24, forKey: Keys.mlxStreamedExpertCacheSlots)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: qwen4, defaults: defaults, physicalMemoryBytes: 36 * gib) == 64)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: defaults, physicalMemoryBytes: 36 * gib) == 64)
+
+        // Qwen4 SSD reports its full 1M context rather than clamping to the 4K–32K picker;
+        // Inkling 2 SSD remains bounded to the 4K–32K context picker.
+        let qwen4SSD = try #require(ModelCatalog.model(for: qwen4.modelID))
+        let inklingSSD = try #require(ModelCatalog.model(for: inkling.modelID))
+        #expect(qwen4SSD.runtimeContextTokens == 1_048_576)
+        #expect(StreamedMoERuntimeSettings.allowedContextTokens.contains(
+            inklingSSD.runtimeContextTokens))
+    }
+
+    @Test func applyingKnownCapabilitiesUpgradesVisionFromConfigJSON() {
+        let staleImport = CatalogModel(
+            id: "someone/Custom-Qwen4-35B",
+            displayName: "Custom-Qwen4-35B",
+            sizeGB: 0,
+            ctxTokens: 8_192,
+            quantLabel: "MLX",
+            category: .imported,
+            blurb: "Imported from HuggingFace.",
+            extraEOSTokens: [],
+            thinking: nil,
+            supportsVision: false)
+        let qwen4VisionConfig = Data(
+            #"{"model_type":"qwen4_moe","vision_config":{"depth":27,"hidden_size":1152}}"#.utf8)
+        let upgradedQwen4 = ModelCatalog.applyingKnownCapabilities(
+            to: staleImport, configJSON: qwen4VisionConfig)
+        #expect(upgradedQwen4.supportsVision == true)
+        #expect(upgradedQwen4.ctxTokens == 1_048_576)
+
+        let genericVisionConfig = Data(
+            #"{"model_type":"gemma3","vision_config":{"hidden_size":1152}}"#.utf8)
+        let upgradedGeneric = ModelCatalog.applyingKnownCapabilities(
+            to: staleImport, configJSON: genericVisionConfig)
+        #expect(upgradedGeneric.supportsVision == true)
+    }
+
     @Test func expertCacheBytesPerSlotMatchesInstalledManifests() throws {
         // Checked only where the install exists; the constants stay pinned.
         for variant in StreamedMoEInstall.variants {
@@ -392,5 +497,109 @@ import TurboFieldfare
         }
         #expect(StreamedMoEArchitecture.lfm2moe.expertCacheBytesPerSlot
                 > 2 * StreamedMoEArchitecture.flint.expertCacheBytesPerSlot)
+    }
+
+    @Test func mlxStreamedPerModelPresetsIsolationAndSlowNotices() throws {
+        let qwen4 = MLXStreamedInstall.qwen4_35B_A3B_4Bit
+        let inkling = MLXStreamedInstall.inkling2Mini4Bit
+        let gib: UInt64 = 1_073_741_824
+
+        // RAM-aware per-variant expert cache recommendations.
+        #expect(qwen4.recommendedExpertCacheSlots(physicalMemoryBytes: 36 * gib) == 64)
+        #expect(qwen4.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib) == 64)
+        #expect(qwen4.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib) == 32)
+        #expect(qwen4.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib) == 16)
+
+        #expect(inkling.recommendedExpertCacheSlots(physicalMemoryBytes: 64 * gib) == 128)
+        #expect(inkling.recommendedExpertCacheSlots(physicalMemoryBytes: 32 * gib) == 64)
+        #expect(inkling.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib) == 32)
+        #expect(inkling.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib) == 16)
+        #expect(inkling.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib) == 8)
+
+        #expect(inkling.recommendedContextTokens(physicalMemoryBytes: 24 * gib) == 8_192)
+        #expect(inkling.recommendedContextTokens(physicalMemoryBytes: 16 * gib) == 4_096)
+
+        let suiteName = "MLXChatTests.MLXStreamedPerModel.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Unconfigured models resolve to their own variant's recommendation.
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: qwen4, defaults: defaults, physicalMemoryBytes: 24 * gib) == 64)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: defaults, physicalMemoryBytes: 24 * gib) == 32)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: defaults, physicalMemoryBytes: 32 * gib) == 64)
+
+        // Per-model isolation: changing Qwen4 to 32 does not clobber Inkling 2.
+        MLXStreamedInstall.setExpertCacheSlots(
+            32, for: qwen4, defaults: defaults, physicalMemoryBytes: 36 * gib)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: qwen4, defaults: defaults, physicalMemoryBytes: 36 * gib) == 32)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: defaults, physicalMemoryBytes: 36 * gib) == 64)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: defaults, physicalMemoryBytes: 24 * gib) == 32)
+
+        // applyRecommendedSettingsIfUnconfigured seeds once and stays idempotent.
+        let idempotentSuite = "MLXChatTests.MLXStreamedIdempotent.\(UUID().uuidString)"
+        let idempotentDefaults = try #require(UserDefaults(suiteName: idempotentSuite))
+        defer { idempotentDefaults.removePersistentDomain(forName: idempotentSuite) }
+
+        #expect(!MLXStreamedInstall.hasConfiguredExpertCacheSlots(
+            for: qwen4, defaults: idempotentDefaults))
+        MLXStreamedInstall.applyRecommendedSettingsIfUnconfigured(
+            for: qwen4, defaults: idempotentDefaults, physicalMemoryBytes: 36 * gib)
+        #expect(MLXStreamedInstall.hasConfiguredExpertCacheSlots(
+            for: qwen4, defaults: idempotentDefaults))
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: qwen4, defaults: idempotentDefaults, physicalMemoryBytes: 36 * gib) == 64)
+        #expect(idempotentDefaults.dictionary(
+            forKey: Keys.streamedModelContextTokensByModel)?[qwen4.modelID] == nil)
+
+        MLXStreamedInstall.setExpertCacheSlots(
+            32, for: qwen4, defaults: idempotentDefaults, physicalMemoryBytes: 36 * gib)
+        MLXStreamedInstall.applyRecommendedSettingsIfUnconfigured(
+            for: qwen4, defaults: idempotentDefaults, physicalMemoryBytes: 36 * gib)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: qwen4, defaults: idempotentDefaults, physicalMemoryBytes: 36 * gib) == 32)
+
+        MLXStreamedInstall.applyRecommendedSettingsIfUnconfigured(
+            for: inkling, defaults: idempotentDefaults, physicalMemoryBytes: 24 * gib)
+        #expect(
+            MLXStreamedInstall.currentExpertCacheSlots(
+                for: inkling, defaults: idempotentDefaults, physicalMemoryBytes: 24 * gib) == 32)
+        #expect(
+            MLXStreamedInstall.currentContextTokens(
+                for: inkling, defaults: idempotentDefaults, physicalMemoryBytes: 24 * gib) == 8_192)
+        MLXStreamedInstall.setContextTokens(16_384, for: inkling, defaults: idempotentDefaults)
+        MLXStreamedInstall.applyRecommendedSettingsIfUnconfigured(
+            for: inkling, defaults: idempotentDefaults, physicalMemoryBytes: 24 * gib)
+        #expect(
+            MLXStreamedInstall.currentContextTokens(
+                for: inkling, defaults: idempotentDefaults, physicalMemoryBytes: 24 * gib) == 16_384)
+
+        // Slow-performance notices appear strictly below each variant's recommended slots.
+        let qwenSlow = try #require(
+            qwen4.slowPerformanceNotice(forSlots: 32, physicalMemoryBytes: 36 * gib))
+        #expect(qwenSlow.contains("64-slot"))
+        #expect(qwenSlow.contains(qwen4.displayName))
+        #expect(qwen4.slowPerformanceNotice(forSlots: 64, physicalMemoryBytes: 36 * gib) == nil)
+        #expect(qwen4.slowPerformanceNotice(forSlots: 128, physicalMemoryBytes: 36 * gib) == nil)
+
+        let inklingSlow = try #require(
+            inkling.slowPerformanceNotice(forSlots: 16, physicalMemoryBytes: 24 * gib))
+        #expect(inklingSlow.contains("32-slot"))
+        #expect(inklingSlow.contains(inkling.displayName))
+        #expect(inkling.slowPerformanceNotice(forSlots: 32, physicalMemoryBytes: 24 * gib) == nil)
+        #expect(inkling.slowPerformanceNotice(forSlots: 64, physicalMemoryBytes: 24 * gib) == nil)
     }
 }

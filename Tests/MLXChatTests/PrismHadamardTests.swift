@@ -35,7 +35,17 @@ import Testing
         a.shape == b.shape && a.allClose(b, rtol: tolerance, atol: tolerance).item(Bool.self)
     }
 
+    private static let modelType = "prism_hadamard_qwen35"
     private static let blockSize = 128
+
+    private static func makePolicy(configJSON data: Data) throws -> HadamardQuantizedCheckpointPolicy {
+        let manifest = try JSONDecoder.json5().decode(HadamardQuantizedManifest.self, from: data)
+        return try HadamardQuantizedCheckpointPolicy(
+            manifest: manifest,
+            baseModelType: "qwen3_5",
+            tensorNamespace: "mlx-vlm-qwen3_5",
+            pathPrefix: "language_model.")
+    }
 
     private static func manifestModules() -> [[String: Any]] {
         var modules: [[String: Any]] = [
@@ -203,16 +213,16 @@ import Testing
     // MARK: - Registry
 
     @Test func visionFactoryBuildsQwen35WithEveryManifestModuleRotated() async throws {
-        await PrismHadamardQwen35.register()
         let model = try await VLMTypeRegistry.shared.createModel(
-            configuration: Self.config(), modelType: PrismHadamardQwen35.modelType)
+            configuration: Self.config(), modelType: Self.modelType)
+        #expect(model is MLXVLM.PrismHadamardQwen35)
         try expectRotated(model)
     }
 
     @Test func textFactoryBuildsQwen35WithEveryManifestModuleRotated() async throws {
-        await PrismHadamardQwen35.register()
         let model = try await LLMTypeRegistry.shared.createModel(
-            configuration: Self.config(), modelType: PrismHadamardQwen35.modelType)
+            configuration: Self.config(), modelType: Self.modelType)
+        #expect(model is MLXLLM.PrismHadamardQwen35Model)
         try expectRotated(model)
     }
 
@@ -238,17 +248,17 @@ import Testing
         #expect(rotated.count == Self.manifestModules().count)
     }
 
-    // MARK: - Post-load preparation
+    // MARK: - Checkpoint preparation
 
-    @Test func prepareLoadedCastsUnpackedFloatsAndKeepsPackedAndALog() async throws {
-        await PrismHadamardQwen35.register()
+    @Test func prepareCheckpointCastsUnpackedFloatsAndKeepsPackedAndALog() async throws {
         let data = try Self.config()
         let model = try await LLMTypeRegistry.shared.createModel(
-            configuration: data, modelType: PrismHadamardQwen35.modelType)
-        let policy = try PrismHadamardQwen35.policy(configJSON: data)
-        try policy.prepareLoaded(model)
+            configuration: data, modelType: Self.modelType)
+        let policy = try Self.makePolicy(configJSON: data)
+        let rawWeights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let prepared = try policy.prepare(ModelCheckpoint(weights: rawWeights))
 
-        let parameters = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let parameters = prepared.weights
         let prefix = "language_model.model.layers.0."
         #expect(parameters["language_model.model.norm.weight"]?.dtype == .float16)
         #expect(parameters[prefix + "linear_attn.in_proj_a.weight"]?.dtype == .float16)
@@ -257,19 +267,17 @@ import Testing
         #expect(parameters[prefix + "linear_attn.in_proj_qkv.signs"]?.dtype == .float32)
     }
 
-    @Test func prepareLoadedRejectsSignsOtherThanPlusOrMinusOne() async throws {
-        await PrismHadamardQwen35.register()
+    @Test func prepareCheckpointRejectsSignsOtherThanPlusOrMinusOne() async throws {
         let data = try Self.config()
         let model = try await LLMTypeRegistry.shared.createModel(
-            configuration: data, modelType: PrismHadamardQwen35.modelType)
+            configuration: data, modelType: Self.modelType)
         let path = "language_model.model.layers.1.mlp.up_proj"
-        model.update(parameters: ModuleParameters.unflattened([
-            path + ".signs": MLXArray.ones([256], dtype: .float32) * 0.5
-        ]))
-        let policy = try PrismHadamardQwen35.policy(configJSON: data)
+        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        weights[path + ".signs"] = MLXArray.ones([256], dtype: .float32) * 0.5
+        let policy = try Self.makePolicy(configJSON: data)
 
         #expect(throws: HadamardQuantizedCheckpointError.invalidSigns(path)) {
-            try policy.prepareLoaded(model)
+            _ = try policy.prepare(ModelCheckpoint(weights: weights))
         }
     }
 
@@ -285,12 +293,11 @@ import Testing
         ]
         for (overrides, expected) in cases {
             let data = try Self.config(overrides: overrides)
-            #expect(throws: expected) { try PrismHadamardQwen35.policy(configJSON: data) }
+            #expect(throws: expected) { try Self.makePolicy(configJSON: data) }
         }
     }
 
     @Test func blockThatDoesNotDivideTheWidthIsRejected() async throws {
-        await PrismHadamardQwen35.register()
         var modules = Self.manifestModules()
         modules[0]["block"] = 512
         let data = try Self.config(modules: modules)
@@ -298,12 +305,11 @@ import Testing
         await #expect(throws: HadamardQuantizedCheckpointError.unsupportedBlockSize(
             "language_model.lm_head", block: 512, width: 256)) {
             _ = try await VLMTypeRegistry.shared.createModel(
-                configuration: data, modelType: PrismHadamardQwen35.modelType)
+                configuration: data, modelType: Self.modelType)
         }
     }
 
     @Test func manifestNamingAMissingModuleIsRejected() async throws {
-        await PrismHadamardQwen35.register()
         var modules = Self.manifestModules()
         modules.append(["path": "model.layers.9.mlp.up_proj", "block": 128, "dtype": "float16"])
         let data = try Self.config(modules: modules)
@@ -311,13 +317,7 @@ import Testing
         await #expect(throws: HadamardQuantizedCheckpointError.moduleNotFound(
             "language_model.model.layers.9.mlp.up_proj")) {
             _ = try await LLMTypeRegistry.shared.createModel(
-                configuration: data, modelType: PrismHadamardQwen35.modelType)
+                configuration: data, modelType: Self.modelType)
         }
-    }
-
-    @Test func prismConfigIsRecognisedOnlyByItsModelType() throws {
-        #expect(PrismHadamardQwen35.isPrismConfig(try Self.config()))
-        #expect(!PrismHadamardQwen35.isPrismConfig(Data(#"{"model_type":"qwen3_5"}"#.utf8)))
-        #expect(!PrismHadamardQwen35.isPrismConfig(Data("not json".utf8)))
     }
 }

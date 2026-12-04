@@ -1,5 +1,4 @@
 import AppKit
-import MarkdownUI
 import SwiftUI
 import WebKit
 
@@ -26,7 +25,6 @@ struct ExpandableArtifactCard: View {
         case .code: return "chevron.left.forwardslash.chevron.right"
         case .html: return "safari"
         case .svg: return "photo"
-        case .markdown: return "doc.richtext"
         }
     }
 
@@ -57,6 +55,7 @@ struct ExpandableArtifactCard: View {
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
+            copied = false
         }
         .alert(
             "Couldn’t save artifact",
@@ -166,13 +165,6 @@ struct ExpandableArtifactCard: View {
             WebHTMLView(html: """
                 <!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh">\(artifact.content)</body></html>
                 """)
-        case .markdown:
-            ScrollView {
-                Markdown(MarkdownContent(artifact.content))
-                    .markdownTheme(.chat)
-                    .markdownCodeSyntaxHighlighter(HighlightrHighlighter.forScheme(colorScheme))
-                    .padding(16)
-            }
         case .code:
             codeView
         }

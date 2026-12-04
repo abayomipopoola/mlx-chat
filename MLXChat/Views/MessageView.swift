@@ -317,6 +317,7 @@ private struct CopyButton: View {
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
+            copied = false
         }
     }
 }

@@ -1,5 +1,19 @@
 import SwiftUI
 
+private extension PromptPreset {
+    /// Per-preset icon color (MLX Studio's palette).
+    var tint: Color {
+        switch self {
+        case .general: return .iconBlue
+        case .creative: return .pink
+        case .roleplay: return .iconPurple
+        case .coding: return .brandGreen
+        case .reasoning: return .iconOrange
+        case .custom: return .secondary
+        }
+    }
+}
+
 /// Toolbar prompt-preset picker: choose a system-prompt preset, or edit the
 /// selected one. Toggles the root-hosted prompt dropdown (see WindowDropdown);
 /// the panel lives at the window root because the header's `.safeAreaInset`
@@ -15,25 +29,13 @@ struct PromptPresetMenu: View {
         PromptPreset(rawValue: selectedRaw) ?? .general
     }
 
-    /// Per-preset icon color (MLX Studio's palette).
-    private func tint(for preset: PromptPreset) -> Color {
-        switch preset {
-        case .general: return .iconBlue
-        case .creative: return .pink
-        case .roleplay: return .iconPurple
-        case .coding: return .brandGreen
-        case .reasoning: return .iconOrange
-        case .custom: return .secondary
-        }
-    }
-
     var body: some View {
         Button {
             dropdown.toggle(.promptPresets)
         } label: {
             Image(systemName: current.icon)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(tint(for: current))
+                .foregroundStyle(current.tint)
                 .studioHeaderIconChip()
         }
         .buttonStyle(.plain)
@@ -66,21 +68,8 @@ struct PromptPresetPanel: View {
         PromptPreset(rawValue: selectedRaw) ?? .general
     }
 
-    /// Per-preset icon color (MLX Studio's palette).
-    private func tint(for preset: PromptPreset) -> Color {
-        switch preset {
-        case .general: return .iconBlue
-        case .creative: return .pink
-        case .roleplay: return .iconPurple
-        case .coding: return .brandGreen
-        case .reasoning: return .iconOrange
-        case .custom: return .secondary
-        }
-    }
-
     private func choose(_ preset: PromptPreset) {
         selectedRaw = preset.rawValue
-        UserDefaults.standard.set(preset.rawValue, forKey: Keys.promptPreset)
         dropdown.open = nil
     }
 
@@ -127,7 +116,7 @@ struct PromptPresetPanel: View {
 
                 Image(systemName: preset.icon)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(tint(for: preset))
+                    .foregroundStyle(preset.tint)
                     .frame(width: 16)
                 Text(preset.displayName)
                     .font(Studio.sans(13))

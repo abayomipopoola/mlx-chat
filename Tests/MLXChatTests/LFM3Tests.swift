@@ -53,23 +53,18 @@ import Testing
         try JSONSerialization.data(withJSONObject: object)
     }
 
-    private static func values(_ shape: [Int], phase: Float = 0) -> MLXArray {
-        let count = shape.reduce(1, *)
-        return MLXArray((0 ..< count).map { sin(Float($0) * 0.37 + phase) }, shape)
-    }
-
     private static func maxDifference(_ a: MLXArray, _ b: MLXArray) -> Float {
         abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self)
     }
 
-    private static func makeModel(slidingWindow: Int = 4) async throws -> LFM3NestedModel {
+    private static func makeModel(slidingWindow: Int = 4) async throws -> LFM3OmniModel {
         await LFM3.register()
         MLXRandom.seed(7)
         let model = try await LLMTypeRegistry.shared.createModel(
             configuration: json(omniConfig().merging(
                 ["text_config": textConfig(slidingWindow: slidingWindow)]) { $1 }),
             modelType: "lfm3_omni")
-        let lfm3 = try #require(model as? LFM3NestedModel)
+        let lfm3 = try #require(model as? LFM3OmniModel)
         eval(lfm3)
         return lfm3
     }
@@ -101,52 +96,20 @@ import Testing
     }
 
     @Test func configReadsTextConfigOrTopLevel() throws {
-        let nested = try MLXChat.LFM3Configuration.decode(configJSON: Self.json(Self.omniConfig()))
-        let flat = try MLXChat.LFM3Configuration.decode(configJSON: Self.json(Self.textConfig()))
+        let nested = try LFM3.decodeOmniConfiguration(from: Self.json(Self.omniConfig()))
+        let flat = try LFM3.decodeOmniConfiguration(from: Self.json(Self.textConfig()))
         for config in [nested, flat] {
             #expect(config.hiddenLayers == 5)
             #expect(config.headDim == 8)
-            #expect(config.isSliding(3) && config.isAttention(1) && !config.isAttention(0))
-            #expect(config.ropeParameters["full_attention"]?["partial_rotary_factor"]?.asFloat() == 0.5)
+            #expect(config.layerTypes == [.conv, .fullAttention, .conv, .slidingAttention, .fullAttention])
         }
-    }
-
-    // MARK: - RoPE
-
-    /// Hand-written reference of `Lfm3RotaryEmbedding` + `apply_rotary_pos_emb`: the first
-    /// `partial * dim / 2` inverse frequencies follow the full-dimension progression, the rest are
-    /// zero, and dimension i rotates with i + dim/2.
-    @Test(arguments: [Float(0.5), 1])
-    func ropeMatchesZeroTailReference(partial: Float) {
-        let dim = 8, length = 3, offset = 5, base: Float = 1_000_000
-        let rope = makeLFM3RoPE(
-            headDim: dim,
-            parameters: ["rope_theta": .float(base), "partial_rotary_factor": .float(partial)])
-        let x = Self.values([1, 2, length, dim])
-        let actual = rope(x, offset: offset)
-
-        let angles = Int(partial * Float(dim)) / 2
-        let half = dim / 2
-        let input = x.asArray(Float.self)
-        var expected = input
-        for row in 0 ..< 2 * length {
-            let position = Float(offset + row % length)
-            for i in 0 ..< half {
-                let invFreq = i < angles ? 1 / pow(base, Float(2 * i) / Float(dim)) : 0
-                let (c, s) = (cos(position * invFreq), sin(position * invFreq))
-                let a = input[row * dim + i], b = input[row * dim + i + half]
-                expected[row * dim + i] = a * c - b * s
-                expected[row * dim + i + half] = b * c + a * s
-            }
-        }
-        #expect(Self.maxDifference(actual, MLXArray(expected, x.shape)) < 1e-5)
     }
 
     // MARK: - Weights
 
     @Test func sanitizeKeepsTheLanguageBackboneOnly() async throws {
         let model = try await Self.makeModel()
-        let weights = model.sanitize(weights: [
+        let weights = try model.sanitize(weights: [
             "language_model.model.embed_tokens.weight": MLXArray.zeros([50, 32]),
             "language_model.model.layers.0.conv.conv.weight": MLXArray.zeros([32, 1, 7]),
             "language_model.lm_head.weight": MLXArray.zeros([50, 32]),
@@ -163,20 +126,24 @@ import Testing
 
     @Test func sanitizeAcceptsWeightsWithoutTheWrapper() async throws {
         let model = try await Self.makeModel()
-        let weights = model.sanitize(weights: [
+        let weights = try model.sanitize(weights: [
             "model.embed_tokens.weight": MLXArray.zeros([50, 32]),
             "lm_head.weight": MLXArray.zeros([50, 32]),
         ])
         #expect(Set(weights.keys) == ["language_model.model.embed_tokens.weight"])
     }
 
-    @Test func bothTypesBuildTheNestedModel() async throws {
+    @Test func upstreamLFM3AndAppOmniModelsBothRegisterCleanly() async throws {
         await LFM3.register()
-        for (type, config) in [("lfm3", Self.textConfig()), ("lfm3_omni", Self.omniConfig())] {
-            let model = try await LLMTypeRegistry.shared.createModel(
-                configuration: Self.json(config), modelType: type)
-            #expect(model is LFM3NestedModel, "\(type) built \(Swift.type(of: model))")
-        }
+        let plain = try await LLMTypeRegistry.shared.createModel(
+            configuration: Self.json(Self.textConfig()), modelType: "lfm3")
+        #expect(plain is MLXLLM.LFM3Model)
+        #expect(plain.reasoningConfig != nil)
+
+        let omni = try await LLMTypeRegistry.shared.createModel(
+            configuration: Self.json(Self.omniConfig()), modelType: "lfm3_omni")
+        #expect(omni is LFM3OmniModel)
+        #expect(omni.reasoningConfig == nil)
     }
 
     @Test func modelParametersMatchTheCheckpointLayout() async throws {
@@ -244,10 +211,10 @@ import Testing
         compile(enable: false)
         defer { compile(enable: true) }
         let tokens: [Int32] = [3, 17, 8, 42, 1, 9, 30, 12, 5, 26, 44, 7]
-        Device.withDefaultDevice(.cpu) {
+        try Device.withDefaultDevice(.cpu) {
             let full = model(MLXArray(tokens).reshaped(1, -1), cache: nil)
 
-            let cache = model.newCache(parameters: nil)
+            let cache = try model.newCache(parameters: nil)
             #expect(cache[3] is RotatingKVCache)
             #expect(cache[1] is KVCacheSimple)
             #expect(cache[0] is MambaCache)

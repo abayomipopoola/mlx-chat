@@ -264,21 +264,19 @@ struct ModelsPage: View {
     }
 
     private func presentStreamedSetup(for streamedModel: CatalogModel) {
-        let sourceID = StreamedMoEInstall.variant(
-            forStreamedModelID: streamedModel.id)?.sourceRepoID
-            ?? MLXStreamedInstall.variant(
-                forStreamedModelID: streamedModel.id)?.sourceModelID
-        guard let sourceID,
+        guard let sourceID = StreamedMoEInstall.variant(
+                forStreamedModelID: streamedModel.id)?.sourceRepoID
+                ?? MLXStreamedInstall.variant(
+                    forStreamedModelID: streamedModel.id)?.sourceModelID,
               let sourceModel = ModelCatalog.model(for: sourceID) else { return }
         presentedSheet = .download(model: sourceModel, initialMode: .ssdStreamed)
     }
 
     private func delete(_ model: CatalogModel) {
-        if chat.isStreaming, chat.selectedModelID == model.id {
+        if chat.isStreaming, chat.isModelOrSiblingSelected(model.id) {
             removalError = "Stop the current response before removing \(model.displayName)."
             return
         }
-        chat.runtime.modelDeleted(model.id)
         if model.category == .imported {
             removalError = chat.modelStore.removeImported(model.id)
         } else {
@@ -290,8 +288,14 @@ struct ModelsPage: View {
     }
 
     private func deleteAlertTitle(for model: CatalogModel) -> String {
-        if model.backend == .mlxStreamed {
+        let willTrash = chat.modelStore.willTrashFilesOnDelete(model.id)
+        if model.backend == .mlxStreamed && !willTrash {
             return "Disable SSD-streamed mode?"
+        }
+        if model.backend == .mlx
+            && MLXStreamedInstall.supportsSSDStreaming(sourceModelID: model.id)
+            && !willTrash {
+            return "Remove Standard MLX mode?"
         }
         guard model.backend == .streamedMoE else {
             return "Delete model download?"
@@ -304,20 +308,29 @@ struct ModelsPage: View {
     }
 
     private func deleteActionTitle(for model: CatalogModel) -> String {
-        if model.backend == .mlxStreamed { return "Disable" }
+        let willTrash = chat.modelStore.willTrashFilesOnDelete(model.id)
+        if model.backend == .mlxStreamed && !willTrash {
+            return "Disable"
+        }
+        if model.backend == .mlx
+            && MLXStreamedInstall.supportsSSDStreaming(sourceModelID: model.id)
+            && !willTrash {
+            return "Remove"
+        }
         guard model.backend == .streamedMoE else { return "Delete" }
         return chat.modelStore.streamedModelRemovalKind(for: model.id) == .managed
             ? "Move to Trash" : "Forget"
     }
 
     private func deleteMessage(for model: CatalogModel) -> String {
-        if model.backend == .mlxStreamed {
+        let willTrash = chat.modelStore.willTrashFilesOnDelete(model.id)
+        if model.backend == .mlxStreamed && !willTrash {
             return "Remove \(model.displayName) from SSD-Streamed Models? The shared MLX weights stay on disk."
         }
-        if model.backend == .mlx,
-           let dependent = MLXStreamedInstall.variant(forSourceModelID: model.id),
-           chat.modelStore.isMLXStreamedEnabled(dependent.modelID) {
-            return "Delete \(model.displayName) download? The shared model files are removed from disk, which also disables SSD-streamed mode."
+        if model.backend == .mlx
+            && MLXStreamedInstall.supportsSSDStreaming(sourceModelID: model.id)
+            && !willTrash {
+            return "Remove \(model.displayName) from Local Models? The shared weights stay on disk for SSD-streamed mode, and you can enable Standard MLX again anytime."
         }
         guard model.backend == .streamedMoE else {
             return "Delete \(model.displayName) download? The model files are removed from disk. You can download them again anytime."

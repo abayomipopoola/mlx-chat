@@ -21,12 +21,14 @@ final class StreamedMoEEngine: ChatEngine, @unchecked Sendable {
     init(
         model: CatalogModel,
         modelDirectory: URL,
-        runtimeSettings: StreamedMoERuntimeSettings = .current()
+        runtimeSettings: StreamedMoERuntimeSettings? = nil
     ) {
         precondition(model.backend == .streamedMoE)
         self.model = model
         self.modelDirectory = modelDirectory.standardizedFileURL
         self.runtimeSettings = runtimeSettings
+            ?? StreamedMoERuntimeSettings.current(
+                for: StreamedMoEInstall.variant(forStreamedModelID: model.id))
     }
 
     var isLoaded: Bool { stateLock.withLock { session != nil } }
@@ -352,8 +354,15 @@ actor StreamedMoESession {
     ) async throws -> Double? {
         let startGeneration = loadGeneration
         if let prewarmTask {
-            await prewarmTask.value
-            self.prewarmTask = nil
+            await withTaskCancellationHandler {
+                await prewarmTask.value
+            } onCancel: {
+                prewarmTask.cancel()
+            }
+            if loadGeneration == startGeneration {
+                self.prewarmTask = nil
+            }
+            try Task.checkCancellation()
         }
         guard loadGeneration == startGeneration, let loadedState else {
             throw EngineError.generationFailed("Model is not loaded.")
@@ -427,6 +436,7 @@ actor StreamedMoESession {
 
         let result: RawDecodeResult
         var lastPrefillEvent = Date.distantPast
+        var sawRunnerProgress = false
         do {
             result = try await runRawCompletion(
                 producer: runner,
@@ -439,6 +449,7 @@ actor StreamedMoESession {
                 prefillConfig: prefillConfig,
                 start: start
             ) { progress in
+                sawRunnerProgress = true
                 switch progress {
                 case .prefill(let done, let total):
                     let now = Date()
@@ -455,24 +466,34 @@ actor StreamedMoESession {
         } catch is CancellationError where allowsRewind && multimodalInput == nil {
             eventRouter.flushOnCancel(emit: onEvent)
             // Stop lands between tokens, so a rewindable runner still holds a
-            // valid prefix of this prompt. Keep it for the next turn.
+            // valid prefix of this prompt. Keep it for the next turn — unless
+            // a `.reset` turn was cancelled before the runner reported any
+            // progress, where `continuationPosition` could belong to the prior turn.
             if loadGeneration == startGeneration {
-                let fed = min(runner.continuationPosition, promptIDs.count)
-                kvCache = fed > 0
-                    ? StreamedMoEKVCacheState(
-                        conversationID: conversationID,
-                        systemPrompt: systemPrompt,
-                        thinkingEnabled: thinkingEnabled,
-                        kvTokenIDs: Array(promptIDs.prefix(fed)))
-                    : nil
+                if case .reset = start, !sawRunnerProgress {
+                    kvCache = nil
+                } else {
+                    let fed = min(runner.continuationPosition, promptIDs.count)
+                    kvCache = fed > 0
+                        ? StreamedMoEKVCacheState(
+                            conversationID: conversationID,
+                            systemPrompt: systemPrompt,
+                            thinkingEnabled: thinkingEnabled,
+                            kvTokenIDs: Array(promptIDs.prefix(fed)))
+                        : nil
+                }
             }
             throw CancellationError()
         } catch is CancellationError {
             eventRouter.flushOnCancel(emit: onEvent)
-            kvCache = nil
+            if loadGeneration == startGeneration {
+                kvCache = nil
+            }
             throw CancellationError()
         } catch {
-            kvCache = nil
+            if loadGeneration == startGeneration {
+                kvCache = nil
+            }
             throw error
         }
 
@@ -492,11 +513,14 @@ actor StreamedMoESession {
 
     /// Starts feeding the part of every text prompt that comes before the
     /// user's words (the system prompt and the user-turn header), so the first
-    /// chat resumes after it. Only runners that can rewind take part: their
-    /// cache serves any conversation that shares those tokens.
+    /// chat resumes after it. Both rewindable and non-rewindable runners
+    /// (`RealForwardRunner`) participate: the prewarmed prefix is marked
+    /// `isSystemPrefixOnly` so any first conversation sharing the system prompt
+    /// and thinking mode resumes right after it.
     func prewarm(systemPrompt: String) {
-        guard let state = loadedState, Self.allowsRewind(state.runner),
+        guard let state = loadedState,
               prewarmTask == nil else { return }
+        let startGeneration = loadGeneration
         let thinkingEnabled = Self.thinkingEnabled(state)
         func ids(_ text: String) throws -> [Int32] {
             try Self.textPromptIDs(state, history: [EngineMessage(role: .user, text: text)],
@@ -509,28 +533,36 @@ actor StreamedMoESession {
         let prefix = Array(first.prefix(shared))
         if let kvCache, kvCache.kvTokenIDs.starts(with: prefix) { return }
         prewarmTask = Task {
-            await self.runPrewarm(prefix: prefix, state: state, systemPrompt: systemPrompt,
-                                  thinkingEnabled: thinkingEnabled)
+            await self.runPrewarm(
+                prefix: prefix,
+                state: state,
+                systemPrompt: systemPrompt,
+                thinkingEnabled: thinkingEnabled,
+                generation: startGeneration)
         }
     }
 
-    /// Stops warming between prompt tokens, so an unloaded model frees soon.
-    func cancelPrewarm() {
-        prewarmTask?.cancel()
-    }
-
-    private func runPrewarm(prefix: [Int32], state: LoadedState, systemPrompt: String,
-                            thinkingEnabled: Bool) async {
+    private func runPrewarm(
+        prefix: [Int32],
+        state: LoadedState,
+        systemPrompt: String,
+        thinkingEnabled: Bool,
+        generation: UInt64
+    ) async {
         do {
             try await runRawPrefill(producer: state.runner, promptIds: prefix,
                                     scratch: state.scratch)
+            guard loadGeneration == generation else { return }
             kvCache = StreamedMoEKVCacheState(
                 conversationID: UUID(),
                 systemPrompt: systemPrompt,
                 thinkingEnabled: thinkingEnabled,
-                kvTokenIDs: prefix)
+                kvTokenIDs: prefix,
+                isSystemPrefixOnly: true)
         } catch {
-            kvCache = nil
+            if loadGeneration == generation {
+                kvCache = nil
+            }
         }
     }
 
@@ -763,19 +795,24 @@ struct StreamedMoEEventRouter {
             router.consume(piece, emit: emit)
         } else {
             router.consume(effectiveDelta, emit: emit)
-            if router.isThinking {
-                awaitingThoughtClose = true
-            }
+            awaitingThoughtClose = router.isThinking
         }
     }
 
     mutating func consumeTail(_ text: String, emit: (EngineEvent) -> Void) {
         if let pendingOpen = leadingOpenBuffer {
             leadingOpenBuffer = nil
-            router.consume(pendingOpen + text, emit: emit)
+            let combined = pendingOpen + text
+            let trimmed = String(combined.drop(while: { $0.isWhitespace }))
+            let effective = (!thoughtOpenMarker.isEmpty && trimmed.hasPrefix(thoughtOpenMarker))
+                ? String(trimmed.dropFirst(thoughtOpenMarker.count))
+                : combined
+            router.consume(effective, emit: emit)
+            awaitingThoughtClose = router.isThinking
             return
         }
         router.consume(text, emit: emit)
+        awaitingThoughtClose = router.isThinking
     }
 
     mutating func finish(emit: (EngineEvent) -> Void) {
@@ -839,11 +876,7 @@ enum StreamedMoEPrompt {
                     systemPrompt: systemPrompt,
                     family: tokenizer.chatMLFamily ?? .qwen)
             case .flint:
-                return GFTokenizer.flintPrompt(
-                    turns: history.map {
-                        ($0.role == .assistant ? "assistant" : "user", $0.text)
-                    },
-                    system: systemPrompt)
+                break
             }
         }
 

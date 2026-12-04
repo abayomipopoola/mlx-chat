@@ -13,29 +13,20 @@ final class MarkdownContentCache {
         let math: Bool
     }
 
-    /// Two generations: a full `current` becomes `previous`, and a hit in
-    /// `previous` moves back to `current`, so text in use stays cached.
-    private var current: [Key: MarkdownContent] = [:]
-    private var previous: [Key: MarkdownContent] = [:]
-    private let capacity: Int
+    private var cache: TwoGenerationCache<Key, MarkdownContent>
 
     init(capacity: Int = 256) {
-        self.capacity = capacity
+        self.cache = TwoGenerationCache(capacity: capacity)
     }
 
     /// `math` runs `MathPreprocessor` first, as message bodies need.
     func content(for text: String, math: Bool = true) -> MarkdownContent {
         let key = Key(text: text, math: math)
-        if let cached = current[key] {
+        if let cached = cache.value(forKey: key) {
             return cached
         }
-        let content = previous.removeValue(forKey: key)
-            ?? MarkdownContent(math ? MathPreprocessor.preprocess(text) : text)
-        if current.count >= capacity {
-            previous = current
-            current = [:]
-        }
-        current[key] = content
+        let content = MarkdownContent(math ? MathPreprocessor.preprocess(text) : text)
+        cache.insert(content, forKey: key)
         return content
     }
 }

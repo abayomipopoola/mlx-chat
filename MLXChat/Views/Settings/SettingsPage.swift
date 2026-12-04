@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// In-frame Settings page, arranged like MLX Studio:
-/// MODELS → MEMORY → AI ENGINE → MODEL STORAGE → THEME.
+/// MODELS → MEMORY → PERFORMANCE → AI ENGINE → MODEL STORAGE → THEME.
 /// White cards with hairline strokes.
 struct SettingsPage: View {
     @Environment(UpdateController.self) private var updates
@@ -73,6 +73,10 @@ private struct SettingsContent: View {
 
                 section("Memory") {
                     card { AutoUnloadCard() }
+                }
+
+                section("Performance") {
+                    card { PerformanceCard() }
                 }
 
                 section("AI Engine") {
@@ -177,6 +181,87 @@ private struct AutoUnloadCard: View {
             Text("Frees RAM by unloading models after inactivity.")
                 .font(Studio.sans(10))
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Performance
+
+private struct PerformanceCard: View {
+    @Environment(ChatController.self) private var chat
+    @AppStorage(Keys.turboQuantKVEnabled)
+    private var turboQuantKVEnabled = Keys.Defaults.turboQuantKVEnabled
+    @AppStorage(Keys.speculativeDecodingEnabled)
+    private var speculativeDecodingEnabled = Keys.Defaults.speculativeDecodingEnabled
+
+    private var selectedModel: CatalogModel? {
+        chat.modelStore.model(for: chat.selectedModelID)
+    }
+
+    private var isAppleIntelligenceSelected: Bool {
+        chat.selectedModelID == appleIntelligenceEngineID
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.stack.3d.down.right")
+                        .font(.title3)
+                        .foregroundStyle(Color.brandGreen)
+                        .frame(width: 24)
+                    Text("Compress Long Context (TurboQuant)")
+                        .font(Studio.rowTitle)
+                    Spacer()
+                    Toggle("Compress Long Context (TurboQuant)", isOn: $turboQuantKVEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(Color.brandGreen)
+                        .accessibilityIdentifier("turboQuantKVToggle")
+                }
+                Text("Compresses the KV cache on long chats to save memory and keep decoding fast.")
+                    .font(Studio.sans(10))
+                    .foregroundStyle(.secondary)
+                Text(MLXEngine.turboQuantStatusDescription(
+                    for: selectedModel,
+                    enabled: turboQuantKVEnabled,
+                    speculativeEnabled: speculativeDecodingEnabled,
+                    isAppleIntelligence: isAppleIntelligenceSelected))
+                    .font(Studio.sans(10))
+                    .foregroundStyle(Color.subtitleGray)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("turboQuantKVStatus")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt")
+                        .font(.title3)
+                        .foregroundStyle(Color.brandGreen)
+                        .frame(width: 24)
+                    Text("Speculative Decoding")
+                        .font(Studio.rowTitle)
+                    Spacer()
+                    Toggle("Speculative Decoding", isOn: $speculativeDecodingEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(Color.brandGreen)
+                        .accessibilityIdentifier("speculativeDecodingToggle")
+                }
+                Text("Uses a local draft or multi-token model to speed up replies when installed.")
+                    .font(Studio.sans(10))
+                    .foregroundStyle(.secondary)
+                Text(SpeculativeDecodingResolver.statusDescription(
+                    for: selectedModel,
+                    enabled: speculativeDecodingEnabled,
+                    isAppleIntelligence: isAppleIntelligenceSelected))
+                    .font(Studio.sans(10))
+                    .foregroundStyle(Color.subtitleGray)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("speculativeDecodingStatus")
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ public struct StreamingStopMatcher: Sendable {
 
     public mutating func finish() -> String {
         guard !isStopped else { return "" }
+        isStopped = true
         defer { pending = "" }
         return pending
     }

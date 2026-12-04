@@ -287,8 +287,7 @@ public struct Model {
     /// touches reuse the open backend. The backend resolves the expert to an
     /// cache-slot `(MTLBuffer, offset)` pair.
     public func routedExpert(layer L: Int, expert E: Int) throws -> TensorView {
-        try ensureLayerOpened(L)
-        let backend = streamersQueue.sync { streamersBox.streamers[L]! }
+        let backend = try openedStreamer(forLayer: L)
         let r = try backend.loadExpert(layer: 0, expert: E)
         return TensorView(
             buffer: r.buffer,
@@ -300,11 +299,17 @@ public struct Model {
             dtype: 0)
     }
 
-    /// Open layer L's file + verify SHA, idempotent.
-    func ensureLayerOpened(_ L: Int) throws {
+    /// Open layer L's file + verify SHA if needed, and return its streamer
+    /// atomically inside one `streamersQueue` critical section.
+    func openedStreamer(forLayer L: Int) throws -> PreadExpertStreamer {
         try streamersQueue.sync {
             try openLayerLocked(L)
         }
+    }
+
+    /// Open layer L's file + verify SHA, idempotent.
+    func ensureLayerOpened(_ L: Int) throws {
+        _ = try openedStreamer(forLayer: L)
     }
 
     /// Best-effort overlap hook for prefill: starts the same lazy layer open on
@@ -312,13 +317,13 @@ public struct Model {
     public func beginOpeningRoutedExpertStreamer(layer L: Int) {
         nonisolated(unsafe) let model = self
         streamersQueue.async {
-            try? model.openLayerLocked(L)
+            _ = try? model.openLayerLocked(L)
         }
     }
 
-    private func openLayerLocked(_ L: Int) throws {
-        if streamersBox.streamers[L] != nil {
-            return
+    private func openLayerLocked(_ L: Int) throws -> PreadExpertStreamer {
+        if let existing = streamersBox.streamers[L] {
+            return existing
         }
         let basename = packedExpertsLayout.layers[L].file
         let manifestRel = "packed_experts/\(basename)"
@@ -359,12 +364,14 @@ public struct Model {
         case .pread(let configuredSlotCount):
             slotCount = configuredSlotCount
         }
-        streamersBox.streamers[L] = try PreadExpertStreamer(
+        let streamer = try PreadExpertStreamer(
             layout: layout,
             device: device,
             slotCount: slotCount,
             cachePolicy: expertCachePolicy,
             fileDescriptor: layerFD)
+        streamersBox.streamers[L] = streamer
+        return streamer
     }
 
     /// Test hook: how many layer files have been opened so far.

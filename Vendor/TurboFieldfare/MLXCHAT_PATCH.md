@@ -316,3 +316,31 @@ audit:
   instead of swallowing via `try?`, overflow-check byte totals, and replace the
   `weightsFile` force-unwrap with a typed `RepackError.configurationInvalid`.
 
+## State-machine hardening & dead-code cleanup (local)
+
+- `PreadExpertStreamer.swift`: Invoke `try? beforeAdmitting()` before rethrowing
+  `firstError` in `executeExpertCachePlan(_:skippingMisses:beforeAdmitting:)` so
+  adopted early reads always drain instead of writing into evicted slots.
+- `NextLayerExpertPrefetcher.swift`: Clear `pending` and `pendingLayer` before
+  waiting/rethrowing prior read errors in `beginForward()` and `issue(...)` so
+  one failed early read cannot poison subsequent calls; added `reset()` to drain
+  and clear pending reads cleanly.
+- `Model.swift` & `ModelExpertIO.swift`: Added single-lock
+  `openedStreamer(forLayer:)` so opening and returning a layer streamer happen
+  atomically inside one `streamersQueue.sync`, removing the two-lock TOCTOU
+  force-unwraps.
+- `RealForwardRunner.swift`: Check `prefillChunkState.requireClean(operation: "continuation")`
+  before `resetTransientState()` in `prepareForContinuation(expectedPosition:)`
+  so dirty KV/GDN state from a failed chunk cannot be silently cleared; drain
+  `earlyExpertReads?.reset()` in `reset()`.
+- `LFM2MoEForwardRunner.swift`: Check `Task.checkCancellation()` before touching
+  `pendingReplay` in `prefillChunked` and advance `pendingReplay` only after
+  each chunk commits; in `produce`, remove each replayed token only after `step`
+  succeeds; cancel and clear `prefetches` in `reset()`.
+- `FlintForwardRunner.swift`: Drain `pendingCommands`, cancel and clear
+  `prefetches`, and clear `speculated` in `reset()` before zeroing positions.
+- `StreamingStopMatcher.swift`: Set `isStopped = true` in `finish()` so
+  subsequent `push()` calls stay stopped instead of reactivating.
+- Removed dead `Tokenization/EmitCursor.swift` (`GFEmitCursor`) and its unused
+  `EmitCursorTests` suite.
+

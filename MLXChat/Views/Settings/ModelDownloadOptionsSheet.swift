@@ -24,10 +24,8 @@ struct ModelDownloadOptionsSheet: View {
     let model: CatalogModel
     @State private var selectedMode: ModelDownloadMode
     @State private var registrationError: String?
-    @AppStorage(Keys.streamedModelContextTokens)
-    private var streamedContextTokens = Keys.Defaults.streamedModelContextTokens
-    @AppStorage(Keys.streamedModelExpertCacheSlots)
-    private var streamedExpertCacheSlots = Keys.Defaults.streamedModelExpertCacheSlots
+    @State private var selectedContextTokens: Int
+    @State private var selectedExpertCacheSlots: Int
 
     init(model: CatalogModel, initialMode: ModelDownloadMode = .defaultMode) {
         self.model = model
@@ -36,6 +34,21 @@ struct ModelDownloadOptionsSheet: View {
             ? initialMode
             : (allowed.first ?? .defaultMode)
         _selectedMode = State(initialValue: resolvedMode)
+
+        if let mlxVariant = MLXStreamedInstall.variant(forSourceModelID: model.id) {
+            _selectedContextTokens = State(
+                initialValue: MLXStreamedInstall.currentContextTokens(for: mlxVariant))
+            _selectedExpertCacheSlots = State(
+                initialValue: MLXStreamedInstall.currentExpertCacheSlots(for: mlxVariant))
+        } else if let streamedVariant = StreamedMoEInstall.variant(forSourceModelID: model.id) {
+            let settings = StreamedMoERuntimeSettings.current(for: streamedVariant)
+            _selectedContextTokens = State(initialValue: settings.contextTokens)
+            _selectedExpertCacheSlots = State(initialValue: settings.expertCacheSlots)
+        } else {
+            let settings = StreamedMoERuntimeSettings.current()
+            _selectedContextTokens = State(initialValue: settings.contextTokens)
+            _selectedExpertCacheSlots = State(initialValue: settings.expertCacheSlots)
+        }
     }
 
     private var store: ModelStore { chat.modelStore }
@@ -47,11 +60,27 @@ struct ModelDownloadOptionsSheet: View {
     }
     private var supportsSSDStreaming: Bool { streamedVariant != nil || mlxStreamedVariant != nil }
     private var streamedModelID: String? { streamedVariant?.modelID ?? mlxStreamedVariant?.modelID }
+    private var recommendedExpertCacheSlots: Int? {
+        mlxStreamedVariant?.recommendedExpertCacheSlots()
+            ?? streamedVariant?.recommendedExpertCacheSlots()
+    }
+    private var effectiveExpertCacheSlots: Int {
+        if let mlxStreamedVariant {
+            return mlxStreamedVariant.clampedExpertCacheSlots(selectedExpertCacheSlots)
+        }
+        return selectedExpertCacheSlots
+    }
+    private var slowPerformanceNotice: String? {
+        if let mlxStreamedVariant {
+            return mlxStreamedVariant.slowPerformanceNotice(forSlots: effectiveExpertCacheSlots)
+        }
+        return streamedVariant?.slowPerformanceNotice(forSlots: selectedExpertCacheSlots)
+    }
+    private var hasSharedWeightsOnDisk: Bool {
+        mlxStreamedVariant.map { store.hasUnderlyingMLXWeights(for: $0.sourceModelID) } ?? false
+    }
     private var isSSDReady: Bool {
         streamedModelID.map(store.isAvailable) ?? false
-    }
-    private var isSourceMLXAvailable: Bool {
-        mlxStreamedVariant.map { store.isAvailable($0.sourceModelID) } ?? false
     }
     private var isSSDDownloading: Bool {
         streamedModelID.map(store.isDownloading) ?? false
@@ -61,7 +90,10 @@ struct ModelDownloadOptionsSheet: View {
     }
 
     private var sheetTitle: String {
-        store.isAvailable(model.id) || isSSDReady || managedSSDInstallState == .complete
+        store.isAvailable(model.id)
+            || isSSDReady
+            || managedSSDInstallState == .complete
+            || hasSharedWeightsOnDisk
             ? "Use \(model.displayName)"
             : "Download \(model.displayName)"
     }
@@ -83,8 +115,7 @@ struct ModelDownloadOptionsSheet: View {
         if externalGemmaVisionCompanionMissing { return "Vision pack not found" }
         if isSSDReady { return "Ready to use" }
         if mlxStreamedVariant != nil {
-            if isSourceMLXAvailable { return "Shared weights on disk" }
-            return "Shared download setup"
+            return hasSharedWeightsOnDisk ? "Shared weights ready" : "Automatic setup"
         }
         switch managedSSDInstallState {
         case .complete: return "Install found"
@@ -99,7 +130,7 @@ struct ModelDownloadOptionsSheet: View {
         }
         if isSSDReady { return "checkmark.circle.fill" }
         if mlxStreamedVariant != nil {
-            return isSourceMLXAvailable ? "externaldrive.fill" : "sparkles"
+            return hasSharedWeightsOnDisk ? "externaldrive.fill" : "sparkles"
         }
         switch managedSSDInstallState {
         case .complete: return "externaldrive.fill"
@@ -121,7 +152,8 @@ struct ModelDownloadOptionsSheet: View {
             return "Download vision pack"
         }
         if mlxStreamedVariant != nil {
-            return (isSSDReady || isSourceMLXAvailable) ? "Use SSD Model" : "Download SSD Model"
+            if isSSDReady { return "Use SSD Model" }
+            return hasSharedWeightsOnDisk ? "Enable SSD Model" : "Download SSD Model"
         }
         if isSSDReady || managedSSDInstallState == .complete {
             return "Use SSD Model"
@@ -154,19 +186,13 @@ struct ModelDownloadOptionsSheet: View {
             Divider()
             footer
         }
-        .frame(width: 540, height: supportsSSDStreaming ? 720 : 470)
+        .frame(width: 540, height: supportsSSDStreaming ? 740 : 470)
         .onAppear {
-            validateStreamedRuntimeSettings()
+            loadPerModelRuntimeSettings()
             store.refreshStorageStats()
         }
         .onChange(of: isSSDReady) { wasReady, isReady in
             ssdReadinessChanged(wasReady: wasReady, isReady: isReady)
-        }
-        .onChange(of: streamedContextTokens) { _, _ in
-            streamedRuntimeSettingsChanged()
-        }
-        .onChange(of: streamedExpertCacheSlots) { _, _ in
-            streamedRuntimeSettingsChanged()
         }
         .alert(
             "Couldn’t use model",
@@ -185,58 +211,154 @@ struct ModelDownloadOptionsSheet: View {
             Label("Runtime balance", systemImage: "memorychip")
                 .font(Studio.body14Semibold)
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
+            if mlxStreamedVariant?.supportsFixedContextCap == false {
+                VStack(alignment: .leading, spacing: 5) {
                     Text("Context")
                         .font(Studio.body13)
-                    Spacer()
-                    Text("Larger values use more RAM for the FP16 KV cache.")
+                    Text("Grows on demand (30/40 layers are fixed-size DeltaNet; TurboQuant compresses the 10 attention layers after 512 tokens when enabled).")
                         .font(Studio.sans(10))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("ssdContextDynamicNote")
                 }
-                Picker("Context", selection: $streamedContextTokens) {
-                    ForEach(StreamedMoERuntimeSettings.allowedContextTokens, id: \.self) { tokens in
-                        Text("\(tokens / 1_024)K").tag(tokens)
+            } else {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("Context")
+                            .font(Studio.body13)
+                        Spacer()
+                        Text("Larger values use more RAM for the FP16 KV cache.")
+                            .font(Studio.sans(10))
+                            .foregroundStyle(.secondary)
                     }
+                    let contextSelection = Binding<Int>(
+                        get: { selectedContextTokens },
+                        set: { updateContextTokens($0) })
+                    Picker("Context", selection: contextSelection) {
+                        ForEach(StreamedMoERuntimeSettings.allowedContextTokens, id: \.self) { tokens in
+                            Text("\(tokens / 1_024)K").tag(tokens)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(chat.isStreaming)
+                    .accessibilityIdentifier("ssdContextPicker")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(chat.isStreaming)
-                .accessibilityIdentifier("ssdContextPicker")
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                HStack {
+                HStack(spacing: 6) {
                     Text("Expert cache")
                         .font(Studio.body13)
                     Spacer()
-                    Text("More slots reduce SSD reads and keep more experts in RAM.")
-                        .font(Studio.sans(10))
-                        .foregroundStyle(.secondary)
-                }
-                Picker("Expert cache", selection: $streamedExpertCacheSlots) {
-                    ForEach(StreamedMoERuntimeSettings.allowedExpertCacheSlots, id: \.self) { slots in
-                        Text("\(slots)").tag(slots)
+                    if let recommendedSlots = recommendedExpertCacheSlots {
+                        Text("Recommended: \(recommendedSlots)")
+                            .font(Studio.sans(10))
+                            .foregroundStyle(.secondary)
+                        if effectiveExpertCacheSlots != recommendedSlots {
+                            Button("Reset") {
+                                resetToRecommendedSettings()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(Studio.sans(10, weight: .semibold))
+                            .foregroundStyle(Color.iconBlue)
+                            .disabled(chat.isStreaming)
+                            .accessibilityIdentifier("ssdExpertCacheReset")
+                        }
+                    } else {
+                        Text("More slots reduce SSD reads and keep more experts in RAM.")
+                            .font(Studio.sans(10))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .disabled(chat.isStreaming)
-                .accessibilityIdentifier("ssdExpertCachePicker")
-                if let streamedVariant {
-                    Text("\(streamedExpertCacheSlots) slots use about \(Self.storage(UInt64(streamedExpertCacheSlots) * streamedVariant.architecture.expertCacheBytesPerSlot)) of RAM for \(streamedVariant.displayName) once filled.")
-                        .font(Studio.sans(10))
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("ssdExpertCacheMemory")
-                } else if let mlxStreamedVariant {
-                    Text("\(streamedExpertCacheSlots) slots use about \(Self.storage(mlxStreamedVariant.expertCacheBytes(forSlots: streamedExpertCacheSlots))) of RAM for \(mlxStreamedVariant.displayName) once filled.")
-                        .font(Studio.sans(10))
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("ssdExpertCacheMemory")
+                if let mlxStreamedVariant {
+                    let effectiveSlots = effectiveExpertCacheSlots
+                    let slotsBytes = mlxStreamedVariant.expertCacheBytes(forSlots: effectiveSlots)
+                    let slotSelection = Binding<Int>(
+                        get: { effectiveExpertCacheSlots },
+                        set: { updateExpertCacheSlots($0) })
+                    Picker("Expert cache", selection: slotSelection) {
+                        ForEach(mlxStreamedVariant.allowedExpertCacheSlots, id: \.self) { slots in
+                            Text("\(slots)").tag(slots)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(chat.isStreaming)
+                    .accessibilityIdentifier("ssdExpertCachePicker")
+                    if effectiveSlots >= mlxStreamedVariant.expertCount {
+                        if mlxStreamedVariant.expertCount >= 256, mlxStreamedVariant.lazyVisionBytes > 0 {
+                            Text("All \(mlxStreamedVariant.expertCount) experts stay in RAM (~\(Self.storage(slotsBytes)) + ~\(Self.storage(mlxStreamedVariant.residentCoreBytes)) core; ~\(Self.storage(mlxStreamedVariant.lazyVisionBytes)) vision loads only when you attach an image) while the n-gram table streams from SSD — fastest mode.")
+                                .font(Studio.sans(10))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("ssdExpertCacheMemory")
+                        } else if mlxStreamedVariant.expertCount >= 256 {
+                            Text("All \(mlxStreamedVariant.expertCount) experts stay in RAM (~\(Self.storage(slotsBytes))) while the n-gram table streams from SSD — fastest mode.")
+                                .font(Studio.sans(10))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("ssdExpertCacheMemory")
+                        } else {
+                            Text("All \(mlxStreamedVariant.expertCount) experts stay cached in RAM (about \(Self.storage(slotsBytes))) — fastest mode, zero SSD reads after warmup.")
+                                .font(Studio.sans(10))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("ssdExpertCacheMemory")
+                        }
+                    } else if mlxStreamedVariant.lazyVisionBytes > 0 {
+                        Text("\(effectiveSlots) slots use about \(Self.storage(slotsBytes)) for experts (+ ~\(Self.storage(mlxStreamedVariant.residentCoreBytes)) core; ~\(Self.storage(mlxStreamedVariant.lazyVisionBytes)) vision loads only when you attach an image).")
+                            .font(Studio.sans(10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("ssdExpertCacheMemory")
+                    } else {
+                        Text("\(effectiveSlots) slots use about \(Self.storage(slotsBytes)) of RAM for \(mlxStreamedVariant.displayName) once filled.")
+                            .font(Studio.sans(10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("ssdExpertCacheMemory")
+                    }
+                } else {
+                    let slotSelection = Binding<Int>(
+                        get: { selectedExpertCacheSlots },
+                        set: { updateExpertCacheSlots($0) })
+                    Picker("Expert cache", selection: slotSelection) {
+                        ForEach(StreamedMoERuntimeSettings.allowedExpertCacheSlots, id: \.self) { slots in
+                            Text("\(slots)").tag(slots)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(chat.isStreaming)
+                    .accessibilityIdentifier("ssdExpertCachePicker")
+                    if let streamedVariant {
+                        Text("\(selectedExpertCacheSlots) slots use about \(Self.storage(UInt64(selectedExpertCacheSlots) * streamedVariant.architecture.expertCacheBytesPerSlot)) of RAM for \(streamedVariant.displayName) once filled.")
+                            .font(Studio.sans(10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("ssdExpertCacheMemory")
+                    }
+                }
+
+                if let slowNotice = slowPerformanceNotice {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.top, 1)
+                        Text(slowNotice)
+                            .font(Studio.sans(10))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(Color.iconOrange)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("ssdExpertCacheSlowWarning")
                 }
             }
 
-            Text("The two controls are independent. Changes reload only the SSD-streamed engine; standard MLX models are unchanged.")
+            Text(mlxStreamedVariant?.supportsFixedContextCap == false
+                ? "Changes reload only the SSD-streamed engine; standard MLX models are unchanged."
+                : "The two controls are independent. Changes reload only the SSD-streamed engine; standard MLX models are unchanged.")
                 .font(Studio.sans(10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -400,17 +522,17 @@ struct ModelDownloadOptionsSheet: View {
                         .tint(Color.iconBlue)
                         .accessibilityIdentifier("ssdInstallProgress")
                 } else if isSSDReady {
-                    Text("SSD-streamed mode is active using the shared MLX download. Only the active core, KV cache, and expert cache enter RAM.")
+                    Text("SSD-streamed mode is active on the shared MLX download. Only the shared core, KV cache, and active expert cache stay in memory while routed experts stream from SSD.")
                         .font(Studio.body13)
                         .foregroundStyle(Color.subtitleGray)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if isSourceMLXAvailable {
-                    Text("Shared MLX weights are already on disk. Enable SSD-streamed mode with no extra disk copy.")
+                } else if hasSharedWeightsOnDisk {
+                    Text("The MLX weights are already on disk. Enabling SSD-streamed mode reuses the same download with no extra copy or repack.")
                         .font(Studio.body13)
                         .foregroundStyle(Color.subtitleGray)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Downloads the standard MLX files once and enables SSD-streamed mode with no second copy or repack.")
+                    Text("MLX Chat downloads the MLX checkpoint once and streams routed experts from SSD with no extra copy or repack.")
                         .font(Studio.body13)
                         .foregroundStyle(Color.subtitleGray)
                         .fixedSize(horizontal: false, vertical: true)
@@ -437,7 +559,8 @@ struct ModelDownloadOptionsSheet: View {
                 .keyboardShortcut(.cancelAction)
             Spacer()
             if selectedMode == .mlx {
-                Button(store.isAvailable(model.id) ? "Use MLX Model" : "Download MLX Model") {
+                Button((store.isAvailable(model.id) || hasSharedWeightsOnDisk)
+                    ? "Use MLX Model" : "Download MLX Model") {
                     useOrDownloadMLX()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -472,6 +595,7 @@ struct ModelDownloadOptionsSheet: View {
             modelID: streamedModelID,
             directory: directory)
         if registrationError == nil {
+            StreamedMoERuntimeSettings.applyRecommendedSettingsIfUnconfigured(for: streamedVariant)
             chat.selectModel(streamedModelID)
             dismiss()
         }
@@ -479,6 +603,9 @@ struct ModelDownloadOptionsSheet: View {
 
     private func useOrDownloadMLX() {
         if store.isAvailable(model.id) {
+            chat.selectModel(model.id)
+        } else if hasSharedWeightsOnDisk {
+            store.enableMLXSourceModel(model.id)
             chat.selectModel(model.id)
         } else {
             store.download(model.id)
@@ -489,8 +616,9 @@ struct ModelDownloadOptionsSheet: View {
     private func useOrDownloadSSD() {
         guard let streamedModelID else { return }
         if let mlxStreamedVariant {
+            MLXStreamedInstall.applyRecommendedSettingsIfUnconfigured(for: mlxStreamedVariant)
             let wasSelected = chat.selectedModelID == streamedModelID
-            if store.isAvailable(mlxStreamedVariant.sourceModelID) {
+            if store.hasUnderlyingMLXWeights(for: mlxStreamedVariant.sourceModelID) {
                 store.enableMLXStreamedModel(mlxStreamedVariant.modelID)
                 chat.selectModel(mlxStreamedVariant.modelID)
                 if wasSelected {
@@ -498,10 +626,12 @@ struct ModelDownloadOptionsSheet: View {
                 }
             } else {
                 store.enableAndDownloadMLXStreamedModel(mlxStreamedVariant.modelID)
-                chat.selectModel(mlxStreamedVariant.modelID)
             }
             dismiss()
             return
+        }
+        if let streamedVariant {
+            StreamedMoERuntimeSettings.applyRecommendedSettingsIfUnconfigured(for: streamedVariant)
         }
         if gemmaVisionCompanionMissing {
             store.installStreamedModel(streamedModelID)
@@ -526,14 +656,82 @@ struct ModelDownloadOptionsSheet: View {
         dismiss()
     }
 
-    private func validateStreamedRuntimeSettings() {
-        let settings = StreamedMoERuntimeSettings.current()
-        streamedContextTokens = settings.contextTokens
-        streamedExpertCacheSlots = settings.expertCacheSlots
+    private func loadPerModelRuntimeSettings() {
+        if let mlxStreamedVariant {
+            MLXStreamedInstall.applyRecommendedSettingsIfUnconfigured(for: mlxStreamedVariant)
+            selectedContextTokens = MLXStreamedInstall.currentContextTokens(for: mlxStreamedVariant)
+            selectedExpertCacheSlots = MLXStreamedInstall.currentExpertCacheSlots(
+                for: mlxStreamedVariant)
+        } else if let streamedVariant {
+            StreamedMoERuntimeSettings.applyRecommendedSettingsIfUnconfigured(for: streamedVariant)
+            let settings = StreamedMoERuntimeSettings.current(for: streamedVariant)
+            selectedContextTokens = settings.contextTokens
+            selectedExpertCacheSlots = settings.expertCacheSlots
+        }
     }
 
-    private func streamedRuntimeSettingsChanged() {
-        chat.runtime.streamedModelSettingsDidChange()
+    private func updateContextTokens(_ tokens: Int) {
+        guard tokens != selectedContextTokens else { return }
+        selectedContextTokens = tokens
+        if let mlxStreamedVariant {
+            MLXStreamedInstall.setContextTokens(tokens, for: mlxStreamedVariant)
+        } else if let streamedVariant {
+            StreamedMoERuntimeSettings.setContextTokens(tokens, for: streamedVariant.modelID)
+        }
+        chat.runtime.streamedModelSettingsDidChange(for: streamedModelID)
+    }
+
+    private func updateExpertCacheSlots(_ slots: Int) {
+        if let mlxStreamedVariant {
+            let clamped = mlxStreamedVariant.clampedExpertCacheSlots(slots)
+            guard clamped != selectedExpertCacheSlots else { return }
+            selectedExpertCacheSlots = clamped
+            MLXStreamedInstall.setExpertCacheSlots(clamped, for: mlxStreamedVariant)
+        } else if let streamedVariant {
+            guard slots != selectedExpertCacheSlots else { return }
+            selectedExpertCacheSlots = slots
+            StreamedMoERuntimeSettings.setExpertCacheSlots(slots, for: streamedVariant)
+        } else {
+            return
+        }
+        chat.runtime.streamedModelSettingsDidChange(for: streamedModelID)
+    }
+
+    private func resetToRecommendedSettings() {
+        var changed = false
+        if let mlxStreamedVariant {
+            let recommendedSlots = mlxStreamedVariant.recommendedExpertCacheSlots()
+            if selectedExpertCacheSlots != recommendedSlots {
+                selectedExpertCacheSlots = recommendedSlots
+                MLXStreamedInstall.setExpertCacheSlots(recommendedSlots, for: mlxStreamedVariant)
+                changed = true
+            }
+            if mlxStreamedVariant.supportsFixedContextCap {
+                let recommendedContext = mlxStreamedVariant.recommendedContextTokens()
+                if selectedContextTokens != recommendedContext {
+                    selectedContextTokens = recommendedContext
+                    MLXStreamedInstall.setContextTokens(recommendedContext, for: mlxStreamedVariant)
+                    changed = true
+                }
+            }
+        } else if let streamedVariant {
+            let recommendedSlots = streamedVariant.recommendedExpertCacheSlots()
+            if selectedExpertCacheSlots != recommendedSlots {
+                selectedExpertCacheSlots = recommendedSlots
+                StreamedMoERuntimeSettings.setExpertCacheSlots(recommendedSlots, for: streamedVariant)
+                changed = true
+            }
+            let recommendedContext = streamedVariant.recommendedContextTokens()
+            if selectedContextTokens != recommendedContext {
+                selectedContextTokens = recommendedContext
+                StreamedMoERuntimeSettings.setContextTokens(
+                    recommendedContext, for: streamedVariant.modelID)
+                changed = true
+            }
+        }
+        if changed {
+            chat.runtime.streamedModelSettingsDidChange(for: streamedModelID)
+        }
     }
 
     private static func storage(_ bytes: UInt64) -> String {

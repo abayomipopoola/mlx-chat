@@ -257,6 +257,10 @@ public final class LFM2MoEForwardRunner: ContinuableLogitProducer, ContextWindow
     // MARK: - LogitProducer
 
     public func reset() {
+        for task in prefetches.values {
+            task.cancel()
+        }
+        prefetches.removeAll()
         position = 0
         fedTokens.removeAll(keepingCapacity: true)
         pendingReplay = []
@@ -309,8 +313,8 @@ public final class LFM2MoEForwardRunner: ContinuableLogitProducer, ContextWindow
 
     public func produce(token: Int32, position requested: Int, into logits: MTLBuffer) async throws {
         while let replay = pendingReplay.first {
-            pendingReplay = pendingReplay.dropFirst()
             try await step(token: replay, into: logits, emitsLogits: false)
+            pendingReplay.removeFirst()
         }
         guard requested == position else {
             throw PrefillError.prefillCursorMismatch(
@@ -682,9 +686,10 @@ extension LFM2MoEForwardRunner: ChunkedPrefillRunner {
             throw PrefillError.prefillCursorMismatch(
                 "LFM2 prefill expected position \(continuationPosition), got \(startPosition)")
         }
-        let stream = Array(pendingReplay) + Array(tokens)
-        let replayed = pendingReplay.count
-        pendingReplay = []
+        try Task.checkCancellation()
+        let savedReplay = pendingReplay
+        let stream = Array(savedReplay) + Array(tokens)
+        let replayed = savedReplay.count
         var start = 0
         while start < stream.count {
             try Task.checkCancellation()
@@ -693,6 +698,9 @@ extension LFM2MoEForwardRunner: ChunkedPrefillRunner {
             try await prefillChunk(Array(stream[start..<end]), into: logits,
                                    emitsLogits: end == stream.count) {
                 if before + $0 > replayed { onProgress(before + $0 - replayed) }
+            }
+            if start < replayed {
+                pendingReplay = end >= replayed ? [] : savedReplay.dropFirst(end)
             }
             if end > replayed { onProgress(end - replayed) }
             start = end

@@ -35,7 +35,7 @@ enum SnapshotDownloader {
     }
 
     /// Files an MLX load needs: weights, configs, tokenizer, and chat template.
-    /// Mirrors `ModelStore.downloadPatterns` (`*.safetensors`, `*.json`, `*.jinja`).
+    /// Mirrors MLXLMCommon's model download patterns (`*.safetensors`, `*.json`, `*.jinja`).
     static func isWanted(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         return name.hasSuffix(".safetensors") || name.hasSuffix(".json") || name.hasSuffix(".jinja")
@@ -349,6 +349,7 @@ enum SnapshotDownloader {
         }
 
         // Publish atomically: the plain directory appears only when fully staged.
+        try Task.checkCancellation()
         try publishStagedDirectory(staging: staging, to: destination)
     }
 

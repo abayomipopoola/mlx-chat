@@ -110,10 +110,20 @@ final class NextLayerExpertPrefetcher: @unchecked Sendable {
     /// Drops whatever an earlier forward left pending, so an early read never
     /// crosses a forward. Prefill may change the cache in between.
     func beginForward() throws {
-        try waitForPending()
+        let prior = pending
         pending = []
         pendingLayer = nil
+        try wait(for: prior)
         stats.forwards += 1
+    }
+
+    /// Waits for any in-flight early reads and clears pending state, ignoring
+    /// prior read errors so the prefetcher is clean after runner reset.
+    func reset() {
+        let prior = pending
+        pending = []
+        pendingLayer = nil
+        for read in prior { read.done.wait() }
     }
 
     /// Starts reading `experts` of `layer`, in order, one into each staging
@@ -121,8 +131,10 @@ final class NextLayerExpertPrefetcher: @unchecked Sendable {
     /// still be filling.
     func issue(layer: Int, experts: [Int], streamer: PreadExpertStreamer) throws {
         precondition(experts.count <= staging.count, "more early reads than staging buffers")
-        try waitForPending()
+        let prior = pending
         pending = []
+        pendingLayer = nil
+        try wait(for: prior)
         pendingLayer = layer
         for (index, expert) in experts.enumerated() {
             let done = DispatchGroup()

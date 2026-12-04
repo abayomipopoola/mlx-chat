@@ -86,13 +86,11 @@ final class EngineRuntime {
             throw EngineError.unavailable("Stop the current response before switching models.")
         }
 
-        activeRequestToken &+= 1
-        let requestToken = activeRequestToken
-
         if id == appleIntelligenceEngineID {
             if let message = AppleIntelligenceEngine.availabilityMessage() {
                 throw EngineError.unavailable(message)
             }
+            activeRequestToken &+= 1
             // Switching to Apple Intelligence releases any resident local weights
             // — except mid-generation, where the stream still needs them (the
             // idle auto-unload or a later resolve reclaims them after).
@@ -103,6 +101,9 @@ final class EngineRuntime {
         guard let catalogModel = modelStore.model(for: id) else {
             throw EngineError.generationFailed("Unknown model: \(id)")
         }
+
+        activeRequestToken &+= 1
+        let requestToken = activeRequestToken
 
         // One local model backend in RAM at a time. Preserve `requestToken`
         // (already bumped above) so this in-call unload does not cancel itself.
@@ -134,7 +135,9 @@ final class EngineRuntime {
         // manifest instead. Dense and imported MLX behavior stays unchanged.
         if (catalogModel.backend == .mlx || catalogModel.backend == .mlxStreamed),
            let reason = modelStore.unsupportedReason(for: id) {
-            if activeRequestToken == requestToken {
+            if modelEngine?.id == id, !isGenerating {
+                unloadSlotPreservingRequestToken()
+            } else if activeRequestToken == requestToken, !isGenerating {
                 state = .empty
             }
             throw EngineError.unavailable("\(catalogModel.displayName) can't run in this build: \(reason).")
@@ -154,7 +157,17 @@ final class EngineRuntime {
                 case .mlx:
                     engine = MLXEngine(model: catalogModel)
                 case .mlxStreamed:
-                    engine = MLXEngine(model: catalogModel, streamingSettings: .current())
+                    let variant = MLXStreamedInstall.variant(forStreamedModelID: catalogModel.id)
+                    let slots = MLXStreamedInstall.currentExpertCacheSlots(for: variant)
+                    let streamingSettings = variant.map {
+                        StreamedMoERuntimeSettings(
+                            contextTokens: MLXStreamedInstall.currentContextTokens(for: $0),
+                            expertCacheSlots: StreamedMoERuntimeSettings.current().expertCacheSlots)
+                    } ?? .current()
+                    engine = MLXEngine(
+                        model: catalogModel,
+                        streamingSettings: streamingSettings,
+                        expertCacheSlots: slots)
                 case .streamedMoE:
                     guard let directory = modelStore.availableDirectory(for: id) else {
                         if activeRequestToken == requestToken {
@@ -163,7 +176,11 @@ final class EngineRuntime {
                         throw EngineError.unavailable(
                             "Choose this model’s completed .gturbo directory in Manage Models.")
                     }
-                    engine = StreamedMoEEngine(model: catalogModel, modelDirectory: directory)
+                    let variant = StreamedMoEInstall.variant(forStreamedModelID: id)
+                    engine = StreamedMoEEngine(
+                        model: catalogModel,
+                        modelDirectory: directory,
+                        runtimeSettings: StreamedMoERuntimeSettings.current(for: variant))
                 }
             }
             modelEngine = engine
@@ -179,7 +196,6 @@ final class EngineRuntime {
                 try await engine.load { [weak self] fraction in
                     Task { @MainActor [weak self] in
                         guard let self,
-                              self.activeRequestToken == requestToken,
                               self.modelEngine === engine,
                               case .loading(let currentID, _) = self.state,
                               currentID == id
@@ -215,11 +231,13 @@ final class EngineRuntime {
         }
     }
 
-    /// Stale success must not stamp `.ready` for a prior model over a successor.
+    /// Stale success must not stamp `.ready` for a prior model over a successor,
+    /// nor downgrade an active `.generating` stream back to `.ready`.
     func loadDidSucceed(_ engine: ChatEngine, id: String) throws {
         guard modelEngine === engine, engine.id == id else { throw CancellationError() }
-        state = .ready(id: id)
         lastUsedAt = .now
+        if case .generating(let activeID) = state, activeID == id { return }
+        state = .ready(id: id)
     }
 
     func beginGenerating(id: String) {
@@ -254,19 +272,20 @@ final class EngineRuntime {
     /// Runtime settings shape the KV buffers and expert cache at load time.
     /// Drop only a resident streamed engine so its next load uses new values;
     /// dense MLX and Apple Intelligence remain untouched.
-    func streamedModelSettingsDidChange() {
+    func streamedModelSettingsDidChange(for modelID: String? = nil) {
         guard !isGenerating,
               let id = loadedModelID,
               modelStore.model(for: id)?.backend.isSSDStreamed == true else { return }
+        if let modelID, id != modelID { return }
         unloadCurrent()
     }
 
     /// Called when a model's files are deleted from disk.
     func modelDeleted(_ id: String) {
-        guard let loaded = loadedModelID else { return }
+        guard !isGenerating, let loaded = loadedModelID else { return }
         if loaded == id
-            || MLXStreamedInstall.variant(forStreamedModelID: loaded)?.sourceModelID == id
-        {
+            || (MLXStreamedInstall.variant(forStreamedModelID: loaded)?.sourceModelID == id
+                && modelStore.willTrashFilesOnDelete(id)) {
             unloadCurrent()
         }
     }

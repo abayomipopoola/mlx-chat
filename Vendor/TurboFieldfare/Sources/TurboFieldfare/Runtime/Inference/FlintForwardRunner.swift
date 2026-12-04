@@ -465,6 +465,15 @@ public final class FlintForwardRunner: ContinuableLogitProducer, ContextWindowRe
     }
 
     public func reset() {
+        for cb in pendingCommands {
+            cb.waitUntilCompleted()
+        }
+        pendingCommands.removeAll()
+        for task in prefetches.values {
+            task.cancel()
+        }
+        prefetches.removeAll()
+        speculated.removeAll()
         position = 0
         highWaterPosition = 0
     }

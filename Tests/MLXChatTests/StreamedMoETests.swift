@@ -706,4 +706,111 @@ import TurboFieldfare
         #expect(controller.effectiveSwitchToast == "Thinking off")
         #expect(controller.switchToastStyle == .thinking(enabled: false))
     }
+
+    @Test func perModelPresetsIsolationAndSlowNotices() throws {
+        let gib: UInt64 = 1_073_741_824
+        let gemma = StreamedMoEInstall.standard
+        let qwen36 = StreamedMoEInstall.qwen36
+        let ornith = StreamedMoEInstall.ornith15
+        let lfm25 = StreamedMoEInstall.lfm25
+        let flint = StreamedMoEInstall.flint
+
+        // Architecture-aware RAM presets.
+        #expect(gemma.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib) == 8)
+        #expect(gemma.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib) == 16)
+        #expect(gemma.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib) == 32)
+        #expect(gemma.recommendedExpertCacheSlots(physicalMemoryBytes: 32 * gib) == 32)
+
+        for variant in [qwen36, ornith] {
+            #expect(variant.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib) == 16)
+            #expect(variant.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib) == 24)
+            #expect(variant.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib) == 32)
+            #expect(variant.recommendedExpertCacheSlots(physicalMemoryBytes: 32 * gib) == 32)
+        }
+
+        #expect(lfm25.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib) == 8)
+        #expect(lfm25.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib) == 16)
+        #expect(lfm25.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib) == 16)
+        #expect(lfm25.recommendedExpertCacheSlots(physicalMemoryBytes: 32 * gib) == 24)
+
+        #expect(flint.recommendedExpertCacheSlots(physicalMemoryBytes: 8 * gib) == 16)
+        #expect(flint.recommendedExpertCacheSlots(physicalMemoryBytes: 16 * gib) == 24)
+        #expect(flint.recommendedExpertCacheSlots(physicalMemoryBytes: 24 * gib) == 32)
+        #expect(flint.recommendedExpertCacheSlots(physicalMemoryBytes: 32 * gib) == 32)
+
+        #expect(gemma.recommendedContextTokens(physicalMemoryBytes: 16 * gib) == 4_096)
+        #expect(gemma.recommendedContextTokens(physicalMemoryBytes: 24 * gib) == 8_192)
+        #expect(lfm25.recommendedContextTokens(physicalMemoryBytes: 32 * gib) == 8_192)
+
+        let suiteName = "MLXChatTests.StreamedMoEPerModel.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Per-model defaults and isolation between lfm25 and qwen36.
+        let initialLFM = StreamedMoERuntimeSettings.current(
+            for: lfm25, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(initialLFM.contextTokens == 8_192)
+        #expect(initialLFM.expertCacheSlots == 16)
+
+        let initialQwen = StreamedMoERuntimeSettings.current(
+            for: qwen36, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(initialQwen.contextTokens == 8_192)
+        #expect(initialQwen.expertCacheSlots == 32)
+
+        StreamedMoERuntimeSettings.setExpertCacheSlots(8, for: lfm25, defaults: defaults)
+        StreamedMoERuntimeSettings.setContextTokens(16_384, for: lfm25.modelID, defaults: defaults)
+
+        let updatedLFM = StreamedMoERuntimeSettings.current(
+            for: lfm25, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(updatedLFM.contextTokens == 16_384)
+        #expect(updatedLFM.expertCacheSlots == 8)
+
+        let isolatedQwen = StreamedMoERuntimeSettings.current(
+            for: qwen36, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(isolatedQwen.contextTokens == 8_192)
+        #expect(isolatedQwen.expertCacheSlots == 32)
+
+        // applyRecommendedSettingsIfUnconfigured seeds once and never overwrites user overrides.
+        #expect(!StreamedMoERuntimeSettings.hasConfiguredSettings(for: flint, defaults: defaults))
+        StreamedMoERuntimeSettings.applyRecommendedSettingsIfUnconfigured(
+            for: flint, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(StreamedMoERuntimeSettings.hasConfiguredSettings(for: flint, defaults: defaults))
+        let seededFlint = StreamedMoERuntimeSettings.current(
+            for: flint, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(seededFlint.contextTokens == 8_192)
+        #expect(seededFlint.expertCacheSlots == 32)
+
+        StreamedMoERuntimeSettings.setExpertCacheSlots(16, for: flint, defaults: defaults)
+        StreamedMoERuntimeSettings.setContextTokens(4_096, for: flint.modelID, defaults: defaults)
+        StreamedMoERuntimeSettings.applyRecommendedSettingsIfUnconfigured(
+            for: flint, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        let customFlint = StreamedMoERuntimeSettings.current(
+            for: flint, defaults: defaults, physicalMemoryBytes: 24 * gib)
+        #expect(customFlint.contextTokens == 4_096)
+        #expect(customFlint.expertCacheSlots == 16)
+
+        // Slow-performance notices appear strictly below each model's recommended slots.
+        let qwenNotice = try #require(
+            qwen36.slowPerformanceNotice(forSlots: 16, physicalMemoryBytes: 24 * gib))
+        #expect(qwenNotice.contains("32-slot"))
+        #expect(qwenNotice.contains(qwen36.displayName))
+        #expect(qwen36.slowPerformanceNotice(forSlots: 32, physicalMemoryBytes: 24 * gib) == nil)
+
+        let lfmNotice = try #require(
+            lfm25.slowPerformanceNotice(forSlots: 16, physicalMemoryBytes: 32 * gib))
+        #expect(lfmNotice.contains("24-slot"))
+        #expect(lfmNotice.contains(lfm25.displayName))
+        #expect(lfm25.slowPerformanceNotice(forSlots: 24, physicalMemoryBytes: 32 * gib) == nil)
+        #expect(lfm25.slowPerformanceNotice(forSlots: 32, physicalMemoryBytes: 32 * gib) == nil)
+
+        let gemmaNotice = try #require(
+            gemma.slowPerformanceNotice(forSlots: 8, physicalMemoryBytes: 16 * gib))
+        #expect(gemmaNotice.contains("16-slot"))
+        #expect(gemma.slowPerformanceNotice(forSlots: 16, physicalMemoryBytes: 16 * gib) == nil)
+
+        let flintNotice = try #require(
+            flint.slowPerformanceNotice(forSlots: 24, physicalMemoryBytes: 24 * gib))
+        #expect(flintNotice.contains("32-slot"))
+        #expect(flint.slowPerformanceNotice(forSlots: 32, physicalMemoryBytes: 24 * gib) == nil)
+    }
 }

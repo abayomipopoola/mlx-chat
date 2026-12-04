@@ -31,7 +31,10 @@ enum ModelSupport {
         "qwen3_5",
         "qwen3_5_moe",
         "qwen3_5_text",
-        // Registered by the app (PrismHadamardQwen35), not by mlx-swift-lm.
+        // Registered by the app (Qwen4MoE): Qwen4 multimodal VLM / MoE.
+        "qwen4_moe",
+        "qwen4_exp",
+        // Registered by mlx-swift-lm 3.33.0.
         "prism_hadamard_qwen35",
         // Registered by the app (LFM3); lfm3_omni loads its text backbone only.
         "lfm3",
@@ -110,9 +113,12 @@ enum ModelSupport {
     ]
 
     /// Types the app runs as text-only models even with a `vision_config`: LFM3
-    /// ships an empty one, and LFM3-Omni's vision encoder isn't in this build.
+    /// ships an empty one and LFM3-Omni's vision encoder isn't in this build.
     /// Neither may load through the VLM factory.
-    private static let textOnlyModelTypes: Set<String> = ["lfm3", "lfm3_omni"]
+    private static let textOnlyModelTypes: Set<String> = [
+        "lfm3",
+        "lfm3_omni",
+    ]
 
     private static let supportedBits: Set<Int> = [2, 3, 4, 5, 6, 8]
     private static let supportedGroupSizes: Set<Int> = [32, 64, 128]

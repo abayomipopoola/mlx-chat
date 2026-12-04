@@ -40,24 +40,21 @@ extension Model {
 
     public func adviseRoutedExperts(layer: Int,
                                     experts: [Int]) throws -> ExpertIOAdviceResult {
-        try ensureLayerOpened(layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        let streamer = try openedStreamer(forLayer: layer)
         return streamer.adviseExpertMisses(experts: experts)
     }
 
     public func routedExpertAdviceByteEstimate(layer: Int,
                                                missCount: Int) throws -> UInt64 {
         guard missCount > 0 else { return 0 }
-        try ensureLayerOpened(layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        let streamer = try openedStreamer(forLayer: layer)
         return UInt64(missCount) * streamer.layout.expertStride
     }
 
     public func planRoutedExperts(layer: Int,
                                   experts: [Int],
                                   avoidingSlots: Set<Int> = []) throws -> RoutedExpertFetchPlan? {
-        try ensureLayerOpened(layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        let streamer = try openedStreamer(forLayer: layer)
         let validSlots = Set(avoidingSlots.filter { $0 >= 0 && $0 < streamer.slotCount })
         return RoutedExpertFetchPlan(
             layer: layer,
@@ -68,8 +65,7 @@ extension Model {
                                             experts: [Int],
                                             avoidingSlots: Set<Int> = []) throws
         -> RoutedExpertFetchPlan? {
-        try ensureLayerOpened(layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        let streamer = try openedStreamer(forLayer: layer)
         let validSlots = Set(avoidingSlots.filter { $0 >= 0 && $0 < streamer.slotCount })
         guard let cachePlan = streamer.planExpertsCachedIfPossible(
             experts: experts,
@@ -86,8 +82,7 @@ extension Model {
     }
 
     public func routedExpertBuffers(for plan: RoutedExpertFetchPlan) throws -> [TensorView] {
-        try ensureLayerOpened(plan.layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[plan.layer]! }
+        let streamer = try openedStreamer(forLayer: plan.layer)
         return Self.makeExpertViews(
             streamer.expertCachePlanBuffers(plan.cachePlan),
             layer: plan.layer,
@@ -95,14 +90,12 @@ extension Model {
     }
 
     public func adviseRoutedExperts(plan: RoutedExpertFetchPlan) throws -> ExpertIOAdviceResult {
-        try ensureLayerOpened(plan.layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[plan.layer]! }
+        let streamer = try openedStreamer(forLayer: plan.layer)
         return streamer.adviseExpertCachePlanMisses(plan.cachePlan)
     }
 
     public func fetchRoutedExperts(plan: RoutedExpertFetchPlan) async throws -> [TensorView] {
-        try ensureLayerOpened(plan.layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[plan.layer]! }
+        let streamer = try openedStreamer(forLayer: plan.layer)
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -147,13 +140,11 @@ extension Model {
 
     /// The per-layer streamer, opening the layer's file if needed.
     func routedExpertStreamer(layer: Int) throws -> PreadExpertStreamer {
-        try ensureLayerOpened(layer)
-        return streamersQueue.sync { streamersBox.streamers[layer]! }
+        try openedStreamer(forLayer: layer)
     }
 
     public func fetchRoutedExperts(layer: Int, experts: [Int]) async throws -> [TensorView] {
-        try ensureLayerOpened(layer)
-        let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
+        let streamer = try openedStreamer(forLayer: layer)
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {

@@ -162,10 +162,59 @@ struct ThinkTagFilter {
     }
 }
 
+/// Reasoning effort preset for models with always-on reasoning and token-budget control.
+public enum ThinkingEffort: String, CaseIterable, Identifiable, Sendable {
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .low: "Low"
+        case .medium: "Medium"
+        case .high: "High"
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .low: "Fast"
+        case .medium: "Balanced"
+        case .high: "Deep · best accuracy"
+        }
+    }
+
+    public var maxGenerationTokens: Int {
+        switch self {
+        case .low: 8_192
+        case .medium: 12_288
+        case .high: 16_384
+        }
+    }
+
+    public var maxThinkingTokens: Int {
+        switch self {
+        case .low: 6_000
+        case .medium: 10_000
+        case .high: 14_000
+        }
+    }
+
+    public var minimumAnswerTokens: Int { 2_048 }
+}
+
 enum ThinkingPreference {
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: Keys.thinkingEnabled) as? Bool
             ?? Keys.Defaults.thinkingEnabled
+    }
+
+    static var effort: ThinkingEffort {
+        let raw = UserDefaults.standard.string(forKey: Keys.thinkingEffort)
+            ?? Keys.Defaults.thinkingEffort
+        return ThinkingEffort(rawValue: raw) ?? .high
     }
 }
 

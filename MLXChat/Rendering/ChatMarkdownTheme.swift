@@ -166,6 +166,7 @@ struct ChatCodeBlockView: View {
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
+            copied = false
         }
     }
 }

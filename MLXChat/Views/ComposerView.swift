@@ -5,8 +5,6 @@ import SwiftUI
 struct ComposerAttachments {
     var imageData: Data? = nil
     var attachment: (name: String, text: String)? = nil
-
-    var isEmpty: Bool { imageData == nil && attachment == nil }
 }
 
 /// Bottom input area: engine status rows, error banner, growing text field, send/stop.

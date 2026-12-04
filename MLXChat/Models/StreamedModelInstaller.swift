@@ -277,8 +277,15 @@ final class StreamedModelInstaller: @unchecked Sendable {
                 try? await Task.sleep(for: .milliseconds(500))
             }
         }
-        defer { monitor.cancel() }
-        try await execute(helperURL: helperURL, arguments: arguments)
+        do {
+            try await execute(helperURL: helperURL, arguments: arguments)
+        } catch {
+            monitor.cancel()
+            await monitor.value
+            throw error
+        }
+        monitor.cancel()
+        await monitor.value
     }
 
     func cancel() {

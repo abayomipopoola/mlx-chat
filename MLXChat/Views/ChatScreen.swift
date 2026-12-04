@@ -52,7 +52,9 @@ struct ChatScreen: View {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 ModelPickerMenu()
-                if chat.selectedModelSupportsThinking {
+                if chat.selectedModelSupportsThinkingEffort {
+                    ThinkingEffortMenu()
+                } else if chat.selectedModelSupportsThinking {
                     ThinkingToggle(
                         canDisable: chat.selectedModelSupportsThinkingToggle,
                         modelDisplayName: chat.selectedModelDisplayName
@@ -423,5 +425,104 @@ private struct ThinkingToggle: View {
         return enabled
             ? "Thinking is on — click to turn off"
             : "Thinking is off — click to turn on"
+    }
+}
+
+/// Header capsule for models with always-on reasoning and selectable thinking effort.
+struct ThinkingEffortMenu: View {
+    @AppStorage(Keys.thinkingEffort) private var selectedRaw = Keys.Defaults.thinkingEffort
+    @Environment(HeaderDropdown.self) private var dropdown
+
+    private var current: ThinkingEffort {
+        ThinkingEffort(rawValue: selectedRaw) ?? .high
+    }
+
+    var body: some View {
+        Button {
+            dropdown.toggle(.thinkingEffort)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "lightbulb.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.iconPurple)
+                Text(current.displayName)
+                    .font(Studio.sans(12, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: Studio.headerChipHeight)
+            .studioQuietFill(in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+        .dropdownAnchor(.thinkingEffort, in: dropdown)
+        .accessibilityIdentifier("thinkingEffortButton")
+        .help("Thinking effort: \(current.displayName) — click to adjust")
+    }
+}
+
+/// Root-hosted dropdown panel for selecting Inkling 2's thinking effort preset.
+struct ThinkingEffortPanel: View {
+    @AppStorage(Keys.thinkingEffort) private var selectedRaw = Keys.Defaults.thinkingEffort
+    @Environment(ChatController.self) private var chat
+    @Environment(HeaderDropdown.self) private var dropdown
+
+    private var current: ThinkingEffort {
+        ThinkingEffort(rawValue: selectedRaw) ?? .high
+    }
+
+    private func choose(_ effort: ThinkingEffort) {
+        selectedRaw = effort.rawValue
+        dropdown.open = nil
+        chat.showThinkingToast("Thinking effort: \(effort.displayName)", enabled: true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Thinking Effort")
+                .font(Studio.sans(11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 20)
+                .padding(.bottom, 2)
+            ForEach(ThinkingEffort.allCases) { effort in
+                effortRow(effort)
+            }
+        }
+        .padding(8)
+    }
+
+    private func effortRow(_ effort: ThinkingEffort) -> some View {
+        Button {
+            choose(effort)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .opacity(current == effort ? 1 : 0)
+                    .frame(width: 14)
+
+                Text(effort.displayName)
+                    .font(Studio.sans(13))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Text(effort.hint)
+                    .font(Studio.sans(11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
+        .padding(.vertical, 3)
+        .accessibilityIdentifier("thinkingEffortRow.\(effort.rawValue)")
     }
 }

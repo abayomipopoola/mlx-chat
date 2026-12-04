@@ -371,7 +371,10 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                 errorLock.unlock()
             }
         }
-        if let firstError { throw firstError }
+        if let firstError {
+            try? beforeAdmitting()
+            throw firstError
+        }
         try beforeAdmitting()
 
         cacheLock.lock()

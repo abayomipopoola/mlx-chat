@@ -59,13 +59,11 @@ final class ModelStore {
 
     nonisolated static let hubClient = HubClient(cache: HubCache(cacheDirectory: hubCacheDirectory))
 
-    /// Mirrors MLXLMCommon's package-internal `modelDownloadPatterns`.
-    nonisolated static let downloadPatterns = ["*.safetensors", "*.json", "*.jinja"]
-
     private(set) var downloadProgress: [String: Double] = [:]
     private(set) var downloadErrors: [String: String] = [:]
     private(set) var customModels: [CatalogModel]
     private(set) var enabledMLXStreamedModelIDs: Set<String> = []
+    private(set) var disabledMLXSourceModelIDs: Set<String> = []
     var lastError: String?
 
 #if DEBUG
@@ -186,12 +184,28 @@ final class ModelStore {
         customModelsByID = Dictionary(
             customModels.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first })
-        if let enabled = UserDefaults.standard.array(forKey: Keys.enabledMLXStreamedModelIDs) as? [String] {
-            enabledMLXStreamedModelIDs = Set(enabled.filter {
+        if let savedStreamed = UserDefaults.standard.array(forKey: Keys.enabledMLXStreamedModelIDs) as? [String] {
+            enabledMLXStreamedModelIDs = Set(savedStreamed.filter {
                 MLXStreamedInstall.variant(forStreamedModelID: $0) != nil
             })
-        } else {
-            enabledMLXStreamedModelIDs = []
+        }
+        if let savedDisabled = UserDefaults.standard.array(forKey: Keys.disabledMLXSourceModelIDs) as? [String] {
+            disabledMLXSourceModelIDs = Set(savedDisabled.filter {
+                MLXStreamedInstall.supportsSSDStreaming(sourceModelID: $0)
+            })
+        } else if UserDefaults.standard.object(forKey: Keys.disabledMLXSourceModelIDs) == nil {
+            let selectedID = UserDefaults.standard.string(forKey: Keys.selectedModelID)
+            var migrated: Set<String> = []
+            for streamedID in enabledMLXStreamedModelIDs {
+                if let variant = MLXStreamedInstall.variant(forStreamedModelID: streamedID),
+                   selectedID != variant.sourceModelID {
+                    migrated.insert(variant.sourceModelID)
+                }
+            }
+            disabledMLXSourceModelIDs = migrated
+            if !migrated.isEmpty {
+                persistDisabledMLXSourceModelIDs()
+            }
         }
         restoreStreamedModelDirectories()
         restoreManagedStreamedModelDirectory()
@@ -223,14 +237,13 @@ final class ModelStore {
         guard let base = Self.lookupModel(id: id, customModelsByID: customModelsByID) else {
             return nil
         }
-        let enriched = ModelCatalog.applyingKnownCapabilities(to: base)
         guard let variant = StreamedMoEInstall.variant(forStreamedModelID: id),
               variant.architecture == .gemma4,
               let directory = availableDirectory(for: id)
-        else { return enriched }
+        else { return base }
         return cachedVisionPackPresent(beside: directory)
-            ? enriched.withSupportsVision(true)
-            : enriched
+            ? base.withSupportsVision(true)
+            : base
     }
 
     func gemmaVisionPackMissing(for streamedModelID: String) -> (missing: Bool, isManaged: Bool) {
@@ -340,6 +353,11 @@ final class ModelStore {
         return nil
     }
 
+    func hasUnderlyingMLXWeights(for id: String) -> Bool {
+        _ = availabilityRevision
+        return availabilityCache.directory(for: id) != nil
+    }
+
     func availableDirectory(for id: String) -> URL? {
         _ = availabilityRevision
         if StreamedMoEInstall.variant(forStreamedModelID: id) != nil {
@@ -349,7 +367,80 @@ final class ModelStore {
             guard enabledMLXStreamedModelIDs.contains(id) else { return nil }
             return availabilityCache.directory(for: variant.sourceModelID)
         }
+        if MLXStreamedInstall.supportsSSDStreaming(sourceModelID: id),
+           disabledMLXSourceModelIDs.contains(id) {
+            return nil
+        }
         return availabilityCache.directory(for: id)
+    }
+
+    func isMLXStreamedEnabled(_ id: String) -> Bool {
+        enabledMLXStreamedModelIDs.contains(id)
+    }
+
+    func isMLXSourceDisabled(_ id: String) -> Bool {
+        disabledMLXSourceModelIDs.contains(id)
+    }
+
+    func enableMLXSourceModel(_ id: String) {
+        disabledMLXSourceModelIDs.remove(id)
+        persistDisabledMLXSourceModelIDs()
+        invalidateModelLookupCaches(for: id)
+    }
+
+    func disableMLXSourceModel(_ id: String) {
+        guard MLXStreamedInstall.supportsSSDStreaming(sourceModelID: id) else { return }
+        disabledMLXSourceModelIDs.insert(id)
+        persistDisabledMLXSourceModelIDs()
+        invalidateModelLookupCaches(for: id)
+    }
+
+    func enableMLXStreamedModel(_ id: String) {
+        guard MLXStreamedInstall.variant(forStreamedModelID: id) != nil else { return }
+        enabledMLXStreamedModelIDs.insert(id)
+        persistEnabledMLXStreamedModelIDs()
+        invalidateModelLookupCaches(for: id)
+    }
+
+    func disableMLXStreamedModel(_ id: String) {
+        enabledMLXStreamedModelIDs.remove(id)
+        persistEnabledMLXStreamedModelIDs()
+        invalidateModelLookupCaches(for: id)
+    }
+
+    func enableAndDownloadMLXStreamedModel(_ id: String) {
+        guard let variant = MLXStreamedInstall.variant(forStreamedModelID: id) else { return }
+        let hadWeightsOnDisk = availabilityCache.directory(for: variant.sourceModelID) != nil
+        enableMLXStreamedModel(id)
+        if !hadWeightsOnDisk, downloadTasks[variant.sourceModelID] == nil {
+            disableMLXSourceModel(variant.sourceModelID)
+            download(variant.sourceModelID, enableMLXSource: false)
+        }
+    }
+
+    func willTrashFilesOnDelete(_ id: String) -> Bool {
+        if let variant = MLXStreamedInstall.variant(forStreamedModelID: id) {
+            return disabledMLXSourceModelIDs.contains(variant.sourceModelID)
+        }
+        if let dependent = MLXStreamedInstall.variant(forSourceModelID: id) {
+            return !enabledMLXStreamedModelIDs.contains(dependent.modelID)
+        }
+        if StreamedMoEInstall.variant(forStreamedModelID: id) != nil {
+            return streamedModelRemovalKind(for: id) == .managed
+        }
+        return true
+    }
+
+    private func persistEnabledMLXStreamedModelIDs() {
+        UserDefaults.standard.set(
+            Array(enabledMLXStreamedModelIDs).sorted(),
+            forKey: Keys.enabledMLXStreamedModelIDs)
+    }
+
+    private func persistDisabledMLXSourceModelIDs() {
+        UserDefaults.standard.set(
+            Array(disabledMLXSourceModelIDs).sorted(),
+            forKey: Keys.disabledMLXSourceModelIDs)
     }
 
     func isAvailable(_ id: String) -> Bool {
@@ -365,40 +456,6 @@ final class ModelStore {
         return availableDirectory(for: id) != nil
     }
 
-    func isMLXStreamedEnabled(_ id: String) -> Bool {
-        enabledMLXStreamedModelIDs.contains(id)
-    }
-
-    func enableMLXStreamedModel(_ id: String) {
-        guard MLXStreamedInstall.variant(forStreamedModelID: id) != nil else { return }
-        if enabledMLXStreamedModelIDs.insert(id).inserted {
-            persistEnabledMLXStreamedModelIDs()
-        }
-        invalidateModelLookupCaches(for: id)
-    }
-
-    func disableMLXStreamedModel(_ id: String) {
-        if enabledMLXStreamedModelIDs.remove(id) != nil {
-            persistEnabledMLXStreamedModelIDs()
-        }
-        invalidateModelLookupCaches(for: id)
-    }
-
-    func enableAndDownloadMLXStreamedModel(_ id: String) {
-        guard let variant = MLXStreamedInstall.variant(forStreamedModelID: id) else { return }
-        enableMLXStreamedModel(id)
-        if availabilityCache.directory(for: variant.sourceModelID) == nil,
-           downloadTasks[variant.sourceModelID] == nil {
-            download(variant.sourceModelID)
-        }
-    }
-
-    private func persistEnabledMLXStreamedModelIDs() {
-        UserDefaults.standard.set(
-            enabledMLXStreamedModelIDs.sorted(),
-            forKey: Keys.enabledMLXStreamedModelIDs)
-    }
-
     private func invalidateAvailability(for id: String) {
         availabilityCache.invalidate(id)
         visionPackPresenceCache.removeAll()
@@ -407,6 +464,10 @@ final class ModelStore {
 
     private func invalidateModelLookupCaches(for id: String) {
         unsupportedReasonCache.removeValue(forKey: id)
+        if let variant = MLXStreamedInstall.variant(forStreamedModelID: id) {
+            unsupportedReasonCache.removeValue(forKey: variant.sourceModelID)
+            availabilityCache.invalidate(variant.sourceModelID)
+        }
         if let dependent = MLXStreamedInstall.variant(forSourceModelID: id) {
             unsupportedReasonCache.removeValue(forKey: dependent.modelID)
             availabilityCache.invalidate(dependent.modelID)
@@ -415,7 +476,14 @@ final class ModelStore {
     }
 
     func hasManagedStreamedModelFiles(_ id: String) -> Bool {
-        managedStreamedInstallState(for: id) != .none
+        _ = streamedStorageRevision
+        guard let variant = StreamedMoEInstall.variant(
+            forStreamedModelID: id) else { return false }
+        let paths = variant.managedInstallPaths
+        let fileManager = FileManager.default
+        return fileManager.fileExists(atPath: paths.finalDirectory.path)
+            || fileManager.fileExists(atPath: paths.partialDirectory.path)
+            || fileManager.fileExists(atPath: paths.checkpointFile.path)
     }
 
     func managedStreamedInstallState(for id: String) -> StreamedManagedInstallState {
@@ -439,7 +507,7 @@ final class ModelStore {
         checkpointExists: Bool
     ) -> StreamedManagedInstallState {
         if finalDirectoryExists { return .complete }
-        return partialDirectoryExists || checkpointExists ? .resumable : .none
+        return partialDirectoryExists && checkpointExists ? .resumable : .none
     }
 
     func streamedModelRemovalKind(for id: String) -> StreamedModelRemovalKind? {
@@ -465,7 +533,7 @@ final class ModelStore {
     }
 
     func isUsableLocalSelection(_ id: String) -> Bool {
-        guard isAvailable(id) else { return false }
+        guard model(for: id) != nil, isAvailable(id) else { return false }
         return StreamedMoEInstall.variant(forStreamedModelID: id) != nil
             || unsupportedReason(for: id) == nil
     }
@@ -519,6 +587,10 @@ final class ModelStore {
             return enabledMLXStreamedModelIDs.contains(id)
                 && downloadProgress[variant.sourceModelID] != nil
         }
+        if MLXStreamedInstall.supportsSSDStreaming(sourceModelID: id),
+           disabledMLXSourceModelIDs.contains(id) {
+            return false
+        }
         return downloadProgress[id] != nil
     }
 
@@ -548,9 +620,16 @@ final class ModelStore {
     }
 
     func download(_ id: String) {
+        download(id, enableMLXSource: true)
+    }
+
+    private func download(_ id: String, enableMLXSource: Bool) {
         if MLXStreamedInstall.variant(forStreamedModelID: id) != nil {
             enableAndDownloadMLXStreamedModel(id)
             return
+        }
+        if enableMLXSource && MLXStreamedInstall.supportsSSDStreaming(sourceModelID: id) {
+            enableMLXSourceModel(id)
         }
         guard downloadTasks[id] == nil else { return }
         if StreamedMoEInstall.variant(forStreamedModelID: id) != nil {
@@ -631,11 +710,19 @@ final class ModelStore {
     /// Awaitable variant used by the lazy first-send path.
     func downloadAndWait(_ id: String) async throws {
         if isAvailable(id) { return }
+        try Task.checkCancellation()
         download(id)
-        let trackedDownloadID = MLXStreamedInstall.variant(forStreamedModelID: id)?.sourceModelID ?? id
-        if let task = downloadTasks[trackedDownloadID] ?? streamedInstallTasks[id] {
-            await task.value
+        let taskKey = MLXStreamedInstall.variant(forStreamedModelID: id)?.sourceModelID ?? id
+        if let task = downloadTasks[taskKey] ?? streamedInstallTasks[id] {
+            await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.cancelDownload(id)
+                }
+            }
         }
+        try Task.checkCancellation()
         guard isAvailable(id) else {
             let message = downloadError(for: id) ?? lastError ?? "Download failed."
             throw EngineError.generationFailed(message)
@@ -643,8 +730,8 @@ final class ModelStore {
     }
 
     func cancelDownload(_ id: String) {
-        let resolvedID = MLXStreamedInstall.variant(forStreamedModelID: id)?.sourceModelID ?? id
-        let token = activeDownloadTokens.removeValue(forKey: resolvedID)
+        let taskKey = MLXStreamedInstall.variant(forStreamedModelID: id)?.sourceModelID ?? id
+        let token = activeDownloadTokens.removeValue(forKey: taskKey)
         if StreamedMoEInstall.variant(forStreamedModelID: id) != nil {
             if let task = streamedInstallTasks.removeValue(forKey: id) {
                 task.cancel()
@@ -656,22 +743,57 @@ final class ModelStore {
             streamedInstallers.removeValue(forKey: id)?.cancel()
             streamedInstallProgressByModelID[id] = nil
         }
-        if let task = downloadTasks.removeValue(forKey: resolvedID) {
+        if let task = downloadTasks.removeValue(forKey: taskKey) {
             task.cancel()
             if let token {
-                dyingDownloadTasks[resolvedID] = task
-                dyingDownloadTokens[resolvedID] = token
+                dyingDownloadTasks[taskKey] = task
+                dyingDownloadTokens[taskKey] = token
             }
         }
-        downloadProgress[resolvedID] = nil
+        downloadProgress[taskKey] = nil
+        if let variant = MLXStreamedInstall.variant(forStreamedModelID: id),
+           !hasUnderlyingMLXWeights(for: variant.sourceModelID) {
+            enabledMLXStreamedModelIDs.remove(id)
+            disabledMLXSourceModelIDs.remove(variant.sourceModelID)
+            persistEnabledMLXStreamedModelIDs()
+            persistDisabledMLXSourceModelIDs()
+            invalidateModelLookupCaches(for: id)
+        }
     }
 
-    /// Removes an app-owned install, forgets an external registration, or
-    /// disables an opt-in MLX streamed entry while keeping shared weights.
+    nonisolated static func managedArtifactsToTrash(for id: String) -> [URL] {
+        let storageID = MLXStreamedInstall.variant(forStreamedModelID: id)?.sourceModelID ?? id
+        var artifacts: [URL] = []
+        if let plain = plainDirectory(for: storageID) {
+            artifacts.append(plain)
+            artifacts.append(
+                plain.deletingLastPathComponent()
+                    .appendingPathComponent(plain.lastPathComponent + ".partial", isDirectory: true))
+        }
+        if let hub = hubRepoDirectory(for: storageID) {
+            artifacts.append(hub)
+        }
+        return artifacts
+    }
+
+    /// Removes an app-owned install or forgets an external registration.
     @discardableResult
     func delete(_ id: String) -> String? {
-        if MLXStreamedInstall.variant(forStreamedModelID: id) != nil {
-            disableMLXStreamedModel(id)
+        if let variant = MLXStreamedInstall.variant(forStreamedModelID: id) {
+            if !willTrashFilesOnDelete(id) {
+                disableMLXStreamedModel(id)
+                lastError = nil
+                refreshStorageStats()
+                return nil
+            }
+            return trashMLXArtifacts(for: id, storageID: variant.sourceModelID) {
+                disableMLXStreamedModel(id)
+                enableMLXSourceModel(variant.sourceModelID)
+            }
+        }
+        if MLXStreamedInstall.supportsSSDStreaming(sourceModelID: id),
+           !willTrashFilesOnDelete(id) {
+            disableMLXSourceModel(id)
             lastError = nil
             refreshStorageStats()
             return nil
@@ -681,20 +803,36 @@ final class ModelStore {
             refreshStorageStats()
             return message
         }
-        if downloadTasks[id] != nil {
+        return trashMLXArtifacts(for: id, storageID: id) {
+            if let dependent = MLXStreamedInstall.variant(forSourceModelID: id) {
+                disableMLXStreamedModel(dependent.modelID)
+                enableMLXSourceModel(id)
+            }
+        }
+    }
+
+    private func trashMLXArtifacts(
+        for id: String,
+        storageID: String,
+        onSuccess: () -> Void
+    ) -> String? {
+        if downloadTasks[storageID] != nil {
             cancelDownload(id)
         }
-        var artifacts: [URL] = []
-        if let plain = Self.plainDirectory(for: id) {
-            artifacts.append(plain)
-            artifacts.append(
-                plain.deletingLastPathComponent()
-                    .appendingPathComponent(plain.lastPathComponent + ".partial", isDirectory: true))
-        }
-        if let hub = Self.hubRepoDirectory(for: id) {
-            artifacts.append(hub)
-        }
+        let artifacts = Self.managedArtifactsToTrash(for: id)
         let fileManager = FileManager.default
+        if dyingDownloadTasks[storageID] != nil {
+            let hasArtifactsOnDisk = artifacts.contains { fileManager.fileExists(atPath: $0.path) }
+            if hasArtifactsOnDisk {
+                return "Wait for the model download to stop, then remove it again."
+            }
+            onSuccess()
+            invalidateModelLookupCaches(for: id)
+            refreshStorageStats()
+            downloadErrors[storageID] = nil
+            lastError = nil
+            return nil
+        }
         do {
             try Self.moveExistingManagedArtifactsToTrash(
                 artifacts,
@@ -702,12 +840,10 @@ final class ModelStore {
                 moveToTrash: { url in
                     try fileManager.trashItem(at: url, resultingItemURL: nil)
                 })
-            if let dependent = MLXStreamedInstall.variant(forSourceModelID: id) {
-                disableMLXStreamedModel(dependent.modelID)
-            }
+            onSuccess()
             invalidateModelLookupCaches(for: id)
             refreshStorageStats()
-            downloadErrors[id] = nil
+            downloadErrors[storageID] = nil
             lastError = nil
             return nil
         } catch {
@@ -846,7 +982,7 @@ final class ModelStore {
         } catch is CancellationError {
             return nil
         } catch let error as URLError where error.code == .cancelled {
-            return nil
+            return Task.isCancelled ? nil : "Import was cancelled."
         } catch {
             return "Could not reach Hugging Face: \(error.localizedDescription)"
         }
@@ -869,7 +1005,7 @@ final class ModelStore {
         } catch is CancellationError {
             return nil
         } catch let error as URLError where error.code == .cancelled {
-            return nil
+            return Task.isCancelled ? nil : "Import was cancelled."
         } catch {
             return "Could not verify the model config: \(error.localizedDescription)"
         }
@@ -1007,8 +1143,18 @@ final class ModelStore {
             } catch is CancellationError {
                 // The helper keeps its verified checkpoint so the next click resumes.
             } catch {
+                let textReadyOnDisk = !companionOnly
+                    && variant.architecture == .gemma4
+                    && StreamedMoEInstall.validationError(
+                        at: outputDirectory, for: variant) == nil
                 await MainActor.run { [weak self] in
                     guard let self, self.isCurrentDownload(modelID, token: token) else { return }
+                    if textReadyOnDisk {
+                        _ = self.registerManagedStreamedModelDirectory(
+                            outputDirectory,
+                            variant: variant,
+                            requiresValidation: false)
+                    }
                     let message = error.localizedDescription
                     self.streamedInstallErrors[modelID] = message
                     self.lastError = message
